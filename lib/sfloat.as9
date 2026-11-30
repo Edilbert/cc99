@@ -1,0 +1,748 @@
+*****************************************************************
+* cc99 --short: IEEE 754 single precision arithmetic (6309)     *
+* round to nearest even, results are bit exact                  *
+*                                                               *
+* A float value is held in Q (D = sign, exponent, high          *
+* mantissa bits; W = low mantissa bits), like a long.           *
+*   binary ops : Q = a, stack = ret, b(4) -> Q = a op b, b popped*
+*   compare    : Q = a, stack = ret, b(4) -> D = -1/0/1/2 (NaN), *
+*                b popped                                       *
+*   conversions: Q -> Q                                         *
+*                                                               *
+* unpacked format (7 bytes):                                    *
+*   0: sign ($00/$80)  1-2: biased exponent (signed 16 bit)     *
+*   3-6: mantissa, leading 1 at bit 23 (unpack) or bit 30 (pack)*
+* The routines use static work areas: not reentrant.            *
+*****************************************************************
+*===== sfcore
+SFA     RMB     7               ; operand a
+SFB     RMB     7               ; operand b
+SFR     RMB     7               ; result
+SFP     RMB     6               ; product
+sf_ca   RMB     1               ; class of a: 0 zero 1 finite 2 inf 3 NaN
+sf_cb   RMB     1
+sf_stk  RMB     1               ; sticky bits
+sf_n    RMB     1               ; loop counter
+sf_t    RMB     4
+
+* unpack Q into the area at Y, B = class
+sf_unp  STW     5,Y             ; low mantissa bits
+        CLR     ,Y
+        LSLB                    ; C = low exponent bit
+        ROLA                    ; A = exponent, C = sign
+        ROR     ,Y              ; sign -> bit 7
+        LSRB                    ; B = high mantissa bits
+        CLR     1,Y
+        STA     2,Y
+        CLR     3,Y
+        STB     4,Y
+        TSTA
+        BEQ     sfu_0
+        CMPA    #255
+        BEQ     sfu_x
+        ORB     #$80            ; implicit leading 1
+        STB     4,Y
+        LDB     #1
+        RTS
+sfu_x   LDQ     3,Y             ; infinity or NaN
+        ORR     W,D
+        BEQ     sfu_inf
+        LDB     #3
+        RTS
+sfu_inf LDB     #2
+        RTS
+sfu_0   LDQ     3,Y             ; zero or subnormal
+        ORR     W,D
+        BNE     sfu_s
+        CLRB
+        RTS
+sfu_s   LDD     #1              ; subnormal: normalize to bit 23
+        STD     1,Y
+sfu_s1  TST     4,Y
+        BMI     sfu_s2
+        LDQ     3,Y
+        ADDR    W,W
+        ROLD
+        STQ     3,Y
+        LDX     1,Y
+        LEAX    -1,X
+        STX     1,Y
+        BRA     sfu_s1
+sfu_s2  LDB     #1
+        RTS
+
+* shift the mantissa at Y right by B (0..31), lost bits -> bit 0
+sf_shr  CLR     sf_stk
+        TSTB
+        BEQ     sfs9
+sfs1    CMPB    #8
+        BLO     sfs2
+        LDA     6,Y
+        ORA     sf_stk
+        STA     sf_stk
+        LDA     5,Y
+        STA     6,Y
+        LDA     4,Y
+        STA     5,Y
+        LDA     3,Y
+        STA     4,Y
+        CLR     3,Y
+        SUBB    #8
+        BRA     sfs1
+sfs2    TSTB
+        BEQ     sfs4
+        STB     sf_n
+sfs3    LDQ     3,Y
+        LSRD
+        RORW
+        STQ     3,Y
+        BCC     sfs3a
+        LDA     #1
+        STA     sf_stk
+sfs3a   DEC     sf_n
+        BNE     sfs3
+sfs4    TST     sf_stk
+        BEQ     sfs9
+        LDA     6,Y
+        ORA     #1
+        STA     6,Y
+sfs9    RTS
+
+* normalize the (non zero) mantissa at Y: leading 1 to bit 30
+sf_norm LDQ     3,Y
+        LDX     1,Y
+sfn1    TSTA                    ; byte shift if Q < 2^23
+        BNE     sfn2
+        TSTB
+        BMI     sfn2
+        TFR     B,A             ; shift left 8
+        TFR     E,B
+        TFR     F,E
+        CLRF
+        LEAX    -8,X
+        BRA     sfn1
+sfn2    BITA    #$40
+        BNE     sfn3
+        ADDR    W,W
+        ROLD
+        LEAX    -1,X
+        BRA     sfn2
+sfn3    STQ     3,Y
+        STX     1,Y
+        RTS
+
+* pack the area at Y (mantissa: leading 1 at bit 30 or less for
+* very small values, sticky in bit 0) into Q, rounding to nearest even
+sf_pack LDD     1,Y
+        CMPD    #255
+        LBGE    sf_rinf
+        CMPD    #1
+        BGE     sfp2
+        NEGD                    ; subnormal: shift right by 1 - e
+        ADDD    #1
+        CMPD    #31
+        BLS     sfp1
+        LDQ     3,Y             ; everything shifted out: sticky only
+        ORR     W,D
+        BEQ     sfp0
+        LDQ     #1
+sfp0    STQ     3,Y
+        BRA     sfp1a
+sfp1    JSR     sf_shr
+sfp1a   LDD     #1
+        STD     1,Y
+sfp2    LDB     6,Y             ; rounding: bits 6..0
+        ANDB    #$7F
+        CMPB    #$40
+        BLO     sfp4
+        BHI     sfp3
+        LDB     6,Y             ; tie: round to even (bit 7)
+        BPL     sfp4
+sfp3    LDQ     3,Y
+        ADDW    #$80
+        ADCD    #0
+        STQ     3,Y
+        BPL     sfp4            ; carry into bit 31?
+        LDQ     #$40000000
+        STQ     3,Y
+        LDX     1,Y
+        LEAX    1,X
+        STX     1,Y
+        CMPX    #255
+        BGE     sf_rinf
+sfp4    LDQ     3,Y             ; compose ((e-1) << 23) + (M >> 7)
+        ADDR    W,W
+        ROLD
+        STQ     sf_t            ; M >> 7 = bytes t0 t1 t2
+        LDB     1+1,Y           ; e - 1 (1..254)
+        DECB
+        TFR     B,A
+        CLRB
+        LSRD                    ; (e-1) << 7
+        ADDB    sf_t
+        ADCA    #0
+        ORA     ,Y              ; sign
+        LDW     sf_t+1
+        RTS
+* infinity with the sign at Y
+sf_rinf LDA     ,Y
+        ORA     #$7F
+        LDB     #$80
+        CLRW
+        RTS
+* quiet NaN
+sf_rnan LDQ     #$7FC00000
+        RTS
+* zero with the sign at Y
+sf_rzero
+        LDA     ,Y
+        CLRB
+        CLRW
+        RTS
+
+* unpack Q -> SFA, 2+2,S (the b operand of the caller) -> SFB
+sf_unp2 LDY     #SFA
+        BSR     sf_unp_
+        STB     sf_ca
+        LDQ     4,S
+        LDY     #SFB
+        BSR     sf_unp_
+        STB     sf_cb
+        RTS
+sf_unp_ JMP     sf_unp
+
+* return from a binary operation: pop b
+sf_ret  PULS    X
+        LEAS    4,S
+        JMP     ,X
+
+*===== fadd
+___fsub_q
+        JSR     sf_unp2
+        LDA     SFB
+        EORA    #$80
+        STA     SFB
+        BRA     sfa0
+___fadd_q
+        JSR     sf_unp2
+sfa0    LDA     sf_ca
+        CMPA    #3
+        LBEQ    sfa_nan
+        LDB     sf_cb
+        CMPB    #3
+        LBEQ    sfa_nan
+        CMPA    #2
+        BNE     sfa1
+        CMPB    #2              ; inf + ...
+        BNE     sfa_ra
+        LDA     SFA
+        CMPA    SFB
+        LBNE    sfa_nan         ; inf - inf
+sfa_ra  LDY     #SFA            ; return a (re-packed)
+        BRA     sfa_rp
+sfa1    CMPB    #2
+        BNE     sfa2
+sfa_rb  LDY     #SFB            ; return b
+        BRA     sfa_rp
+sfa2    TSTA
+        BNE     sfa3
+        TSTB
+        BNE     sfa_rb
+        LDA     SFA             ; 0 + 0: -0 only if both are -0
+        ANDA    SFB
+        STA     SFR
+        LDY     #SFR
+        JSR     sf_rzero
+        JMP     sf_ret
+sfa3    TSTB
+        BEQ     sfa_ra
+* both finite and non zero: mantissas to bit 30
+        LDY     #SFA
+        BSR     sfa_sh7
+        LDY     #SFB
+        BSR     sfa_sh7
+        LDD     SFA+1           ; exponent a >= exponent b ?
+        CMPD    SFB+1
+        BGE     sfa4
+        LDX     SFA             ; swap the areas (7 bytes)
+        LDY     SFB
+        STX     SFB
+        STY     SFA
+        LDX     SFA+2
+        LDY     SFB+2
+        STX     SFB+2
+        STY     SFA+2
+        LDX     SFA+4
+        LDY     SFB+4
+        STX     SFB+4
+        STY     SFA+4
+        LDA     SFA+6
+        LDB     SFB+6
+        STA     SFB+6
+        STB     SFA+6
+sfa4    LDD     SFA+1           ; d = ea - eb
+        SUBD    SFB+1
+        CMPD    #31
+        BLS     sfa5
+        LDQ     #1              ; b only sticky
+        STQ     SFB+3
+        BRA     sfa6
+sfa5    LDY     #SFB
+        JSR     sf_shr
+sfa6    LDA     SFA
+        CMPA    SFB
+        BNE     sfa_sub
+        LDQ     SFA+3           ; same sign: add
+        ADDW    SFB+5
+        ADCD    SFB+3
+        BPL     sfa7
+        LSRD                    ; carry into bit 31: shift right
+        RORW
+        BCC     sfa6a
+        STQ     SFA+3           ; lost bit -> sticky
+        LDA     SFA+6
+        ORA     #1
+        STA     SFA+6
+        LDQ     SFA+3
+sfa6a   LDX     SFA+1
+        LEAX    1,X
+        STX     SFA+1
+sfa7    STQ     SFA+3
+        LDY     #SFA
+        JSR     sf_pack
+        JMP     sf_ret
+sfa_sub LDQ     SFA+3           ; different signs: subtract
+        SUBW    SFB+5
+        SBCD    SFB+3
+        BCC     sfa8
+        COMD                    ; |b| > |a|: negate, sign of b
+        COMW
+        ADDW    #1
+        ADCD    #0
+        PSHS    A
+        LDA     SFB
+        STA     SFA
+        PULS    A
+sfa8    STQ     SFA+3
+        ORR     W,D
+        BNE     sfa9
+        CLR     SFR             ; exact zero: +0
+        LDY     #SFR
+        JSR     sf_rzero
+        JMP     sf_ret
+sfa9    LDY     #SFA
+        JSR     sf_norm
+        JSR     sf_pack
+        JMP     sf_ret
+sfa_rp  JSR     sfa_pk
+        JMP     sf_ret
+sfa_nan JSR     sf_rnan
+        JMP     sf_ret
+* mantissa at Y: shift left 7 (bit 23 -> bit 30)
+sfa_sh7 LDQ     3,Y
+        TFR     B,A
+        TFR     E,B
+        TFR     F,E
+        CLRF
+        LSRD
+        RORW
+        STQ     3,Y
+        RTS
+* re-pack an unpacked operand (mantissa at bit 23) or inf
+sfa_pk  LDB     sf_ca
+        CMPY    #SFA
+        BEQ     sfpk1
+        LDB     sf_cb
+sfpk1   CMPB    #2
+        LBEQ    sf_rinf
+        BSR     sfa_sh7
+        JMP     sf_pack
+
+*===== fmul
+___fmul_q
+        JSR     sf_unp2
+        LDA     SFA
+        EORA    SFB
+        STA     SFR             ; sign of the result
+        LDA     sf_ca
+        LDB     sf_cb
+        CMPA    #3
+        BEQ     sfm_nan
+        CMPB    #3
+        BEQ     sfm_nan
+        CMPA    #2
+        BNE     sfm1
+        TSTB                    ; inf * 0
+        BEQ     sfm_nan
+        BRA     sfm_inf
+sfm1    CMPB    #2
+        BNE     sfm2
+        TSTA
+        BEQ     sfm_nan
+sfm_inf LDY     #SFR
+        JSR     sf_rinf
+        JMP     sf_ret
+sfm_nan JSR     sf_rnan
+        JMP     sf_ret
+sfm2    TSTA
+        BEQ     sfm_z
+        TSTB
+        BNE     sfm3
+sfm_z   LDY     #SFR
+        JSR     sf_rzero
+        JMP     sf_ret
+sfm3    LDD     SFA+1           ; e = ea + eb - 127
+        ADDD    SFB+1
+        SUBD    #127
+        STD     SFR+1
+        CLRD                    ; 24 x 24 bit product, 9 byte products
+        STD     SFP
+        STD     SFP+2
+        LDA     SFA+6           ; k = 0
+        LDB     SFB+6
+        MUL
+        STD     SFP+4
+        LDA     SFA+5
+        LDB     SFB+6
+        MUL
+        ADDD    SFP+3
+        STD     SFP+3
+        BCC     sfmc1
+        INC     SFP+2
+sfmc1
+        LDA     SFA+6
+        LDB     SFB+5
+        MUL
+        ADDD    SFP+3
+        STD     SFP+3
+        BCC     sfmc2
+        INC     SFP+2
+sfmc2
+        LDA     SFA+4
+        LDB     SFB+6
+        MUL
+        ADDD    SFP+2
+        STD     SFP+2
+        BCC     sfmc3
+        INC     SFP+1
+sfmc3
+        LDA     SFA+5
+        LDB     SFB+5
+        MUL
+        ADDD    SFP+2
+        STD     SFP+2
+        BCC     sfmc4
+        INC     SFP+1
+sfmc4
+        LDA     SFA+6
+        LDB     SFB+4
+        MUL
+        ADDD    SFP+2
+        STD     SFP+2
+        BCC     sfmc5
+        INC     SFP+1
+sfmc5
+        LDA     SFA+4
+        LDB     SFB+5
+        MUL
+        ADDD    SFP+1
+        STD     SFP+1
+        BCC     sfmc6
+        INC     SFP+0
+sfmc6
+        LDA     SFA+5
+        LDB     SFB+4
+        MUL
+        ADDD    SFP+1
+        STD     SFP+1
+        BCC     sfmc7
+        INC     SFP+0
+sfmc7
+        LDA     SFA+4
+        LDB     SFB+4
+        MUL
+        ADDD    SFP+0
+        STD     SFP+0
+        LDQ     SFP             ; top 32 bits, sticky from the rest
+        STQ     SFR+3
+        LDD     SFP+4
+        BEQ     sfm4
+        LDA     SFR+6
+        ORA     #1
+        STA     SFR+6
+sfm4    LDQ     SFR+3
+        BPL     sfm5
+        LSRD                    ; leading 1 at bit 31: shift right
+        RORW
+        STQ     SFR+3
+        BCC     sfm4a
+        LDA     SFR+6
+        ORA     #1
+        STA     SFR+6
+sfm4a   LDX     SFR+1
+        LEAX    1,X
+        STX     SFR+1
+sfm5    LDY     #SFR
+        JSR     sf_pack
+        JMP     sf_ret
+
+*===== fdiv
+___fdiv_q
+        JSR     sf_unp2
+        LDA     SFA
+        EORA    SFB
+        STA     SFR
+        LDA     sf_ca
+        LDB     sf_cb
+        CMPA    #3
+        BEQ     sfd_nan
+        CMPB    #3
+        BEQ     sfd_nan
+        CMPA    #2
+        BNE     sfd1
+        CMPB    #2              ; inf / inf
+        BEQ     sfd_nan
+        BRA     sfd_inf
+sfd1    CMPB    #2              ; x / inf
+        BEQ     sfd_z
+        TSTB
+        BNE     sfd2
+        TSTA                    ; 0 / 0
+        BEQ     sfd_nan
+sfd_inf LDY     #SFR            ; x / 0
+        JSR     sf_rinf
+        JMP     sf_ret
+sfd_nan JSR     sf_rnan
+        JMP     sf_ret
+sfd2    TSTA
+        BNE     sfd3
+sfd_z   LDY     #SFR
+        JSR     sf_rzero
+        JMP     sf_ret
+sfd3    LDD     SFA+1           ; e = ea - eb + 127
+        SUBD    SFB+1
+        ADDD    #127
+        STD     SFR+1
+        LDQ     SFA+3           ; Ma < Mb: Ma *= 2, e--
+        CMPD    SFB+3
+        BHI     sfd4
+        BLO     sfd3a
+        CMPW    SFB+5
+        BHS     sfd4
+sfd3a   ADDR    W,W
+        ROLD
+        LDX     SFR+1
+        LEAX    -1,X
+        STX     SFR+1
+sfd4    STQ     sf_t            ; remainder
+        CLRD
+        CLRW
+        STQ     SFR+3           ; quotient
+        LDA     #31
+        STA     sf_n
+sfd5    LDQ     SFR+3           ; q <<= 1
+        ADDR    W,W
+        ROLD
+        STQ     SFR+3
+        LDQ     sf_t
+        CMPD    SFB+3
+        BHI     sfd6
+        BLO     sfd7
+        CMPW    SFB+5
+        BLO     sfd7
+sfd6    SUBW    SFB+5           ; r -= Mb, q |= 1
+        SBCD    SFB+3
+        INC     SFR+6
+sfd7    ADDR    W,W             ; r <<= 1
+        ROLD
+        STQ     sf_t
+        DEC     sf_n
+        BNE     sfd5
+        ORR     W,D             ; remainder -> sticky
+        BEQ     sfd8
+        LDA     SFR+6
+        ORA     #1
+        STA     SFR+6
+sfd8    LDY     #SFR
+        JSR     sf_pack
+        JMP     sf_ret
+
+*===== fcmp
+* D = -1 (a < b), 0 (a = b), 1 (a > b), 2 (unordered)
+___fcmp_q
+        STQ     SFA+3
+        LDQ     2,S
+        STQ     SFB+3
+        LDY     #SFA
+        BSR     sfc_key
+        BCS     sfc_un
+        LDY     #SFB
+        BSR     sfc_key
+        BCS     sfc_un
+        LDQ     SFA+3
+        CMPD    SFB+3
+        BHI     sfc_gt
+        BLO     sfc_lt
+        CMPW    SFB+5
+        BHI     sfc_gt
+        BLO     sfc_lt
+        CLRD
+        BRA     sfc_r
+sfc_gt  LDD     #1
+        BRA     sfc_r
+sfc_lt  LDD     #-1
+        BRA     sfc_r
+sfc_un  LDD     #2
+sfc_r   PULS    X
+        LEAS    4,S
+        JMP     ,X
+* value at 3,Y -> ordered unsigned key, C = 1 for NaN
+sfc_key LDQ     3,Y
+        ANDA    #$7F
+        CMPD    #$7F80
+        BHI     sfck_n
+        BLO     sfck1
+        TSTW
+        BNE     sfck_n
+sfck1   ORR     W,D             ; +0 and -0 -> $80000000
+        BNE     sfck2
+        LDQ     #$80000000
+        STQ     3,Y
+        ANDCC   #$FE
+        RTS
+sfck2   LDQ     3,Y
+        TSTA
+        BMI     sfck3
+        ORA     #$80            ; positive: set the top bit
+        STQ     3,Y
+        ANDCC   #$FE
+        RTS
+sfck3   COMD                    ; negative: complement
+        COMW
+        STQ     3,Y
+        ANDCC   #$FE
+        RTS
+sfck_n  ORCC    #$01
+        RTS
+
+*===== fconv
+* long -> float
+___l2f_q
+        CLR     SFR
+        TSTA
+        BPL     sfl1
+        COMD
+        COMW
+        ADDW    #1
+        ADCD    #0
+        PSHS    A
+        LDA     #$80
+        STA     SFR
+        PULS    A
+        BRA     sfl1
+* unsigned long -> float
+___ul2f_q
+        CLR     SFR
+sfl1    STQ     SFR+3
+        ORR     W,D
+        BNE     sfl2
+        LDQ     SFR+3           ; 0 -> +0
+        RTS
+sfl2    LDD     #157
+        STD     SFR+1
+        LDQ     SFR+3
+        BPL     sfl3
+        LSRD                    ; bit 31 set: shift right with sticky
+        RORW
+        STQ     SFR+3
+        BCC     sfl2a
+        LDA     SFR+6
+        ORA     #1
+        STA     SFR+6
+sfl2a   LDD     #158
+        STD     SFR+1
+        BRA     sfl4
+sfl3    LDY     #SFR
+        JSR     sf_norm
+sfl4    LDY     #SFR
+        JMP     sf_pack
+
+* float -> long (truncated, saturated)
+___f2ul_q
+        PSHS    A
+        LDA     #1
+        STA     sf_cb
+        PULS    A
+        BRA     sff0
+___f2l_q
+        CLR     sf_cb
+sff0    LDY     #SFA
+        JSR     sf_unp
+        CMPB    #2
+        BHS     sff_ovf
+        TSTB
+        BEQ     sff_z
+        LDD     SFA+1           ; shift = e - 127
+        SUBD    #127
+        BLT     sff_z
+        CMPD    #32
+        BHS     sff_ovf
+        CMPB    #23
+        BLO     sff_r
+        SUBB    #23
+        STB     sf_n
+        LDQ     SFA+3           ; 24 bit mantissa, leading 1 at bit 23
+        TST     sf_n
+        BEQ     sff2
+sff1    ADDR    W,W
+        ROLD
+        DEC     sf_n
+        BNE     sff1
+        BRA     sff2
+sff_r   NEGB                    ; shift right by 23 - shift
+        ADDB    #23
+        STB     sf_n
+        LDQ     SFA+3
+sff_r1  LSRD
+        RORW
+        DEC     sf_n
+        BNE     sff_r1
+sff2    TST     sf_cb
+        BNE     sff_u
+        TSTA                    ; signed: magnitude > $7FFFFFFF?
+        BPL     sff3
+        TST     SFA
+        BPL     sff_ovf
+        CMPD    #$8000          ; only -2^31
+        BNE     sff_ovf
+        TSTW
+        BNE     sff_ovf
+        RTS
+sff3    TST     SFA
+        BPL     sff9
+sff_ng  COMD
+        COMW
+        ADDW    #1
+        ADCD    #0
+sff9    RTS
+sff_u   TST     SFA
+        BMI     sff_ng
+        RTS
+sff_ovf TST     sf_cb
+        BNE     sff_uo
+        LDA     SFA
+        BMI     sff_mn
+        LDD     #$7FFF
+        LDW     #$FFFF
+        RTS
+sff_mn  LDD     #$8000
+        CLRW
+        RTS
+sff_uo  LDA     SFA
+        BMI     sff_z
+        LDD     #$FFFF
+        LDW     #$FFFF
+        RTS
+sff_z   CLRD
+        CLRW
+        RTS

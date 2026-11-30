@@ -1,0 +1,510 @@
+*****************************************************************
+* cc99 runtime: 64 bit integer arithmetic (long long)           *
+* long long values live on the S stack (8 bytes, big endian),   *
+* like doubles.                                                 *
+* binary helpers: stack = ret, b(8), a(8) -> a = a op b, pop b  *
+*****************************************************************
+*===== llpop
+* return, removing the right operand (8 bytes)
+ll_pop8 PULS    X
+        LEAS    8,S
+        JMP     ,X
+* copy 8 bytes from X to Y
+ll_cp8  LDQ     ,X
+        STQ     ,Y
+        LDQ     4,X
+        STQ     4,Y
+        RTS
+*===== lladd
+___lladd_s
+        LDD     16,S
+        ADDD    8,S
+        STD     16,S
+        LDD     14,S
+        ADCD    6,S
+        STD     14,S
+        LDD     12,S
+        ADCD    4,S
+        STD     12,S
+        LDD     10,S
+        ADCD    2,S
+        STD     10,S
+        JMP     ll_pop8
+*===== llsub
+___llsub_s
+        LDD     16,S
+        SUBD    8,S
+        STD     16,S
+        LDD     14,S
+        SBCD    6,S
+        STD     14,S
+        LDD     12,S
+        SBCD    4,S
+        STD     12,S
+        LDD     10,S
+        SBCD    2,S
+        STD     10,S
+        JMP     ll_pop8
+*===== lland
+___lland_s
+        LDD     10,S
+        ANDD    2,S
+        STD     10,S
+        LDD     12,S
+        ANDD    4,S
+        STD     12,S
+        LDD     14,S
+        ANDD    6,S
+        STD     14,S
+        LDD     16,S
+        ANDD    8,S
+        STD     16,S
+        JMP     ll_pop8
+*===== llor
+___llor_s
+        LDD     10,S
+        ORD     2,S
+        STD     10,S
+        LDD     12,S
+        ORD     4,S
+        STD     12,S
+        LDD     14,S
+        ORD     6,S
+        STD     14,S
+        LDD     16,S
+        ORD     8,S
+        STD     16,S
+        JMP     ll_pop8
+*===== llxor
+___llxor_s
+        LDD     10,S
+        EORD    2,S
+        STD     10,S
+        LDD     12,S
+        EORD    4,S
+        STD     12,S
+        LDD     14,S
+        EORD    6,S
+        STD     14,S
+        LDD     16,S
+        EORD    8,S
+        STD     16,S
+        JMP     ll_pop8
+*===== llneg
+* negate the value on the stack in place
+___llneg_s
+        LEAY    2,S
+* negate 8 bytes at Y
+ll_negy CLRD
+        SUBD    6,Y
+        STD     6,Y
+        LDD     #0
+        SBCD    4,Y
+        STD     4,Y
+        LDD     #0
+        SBCD    2,Y
+        STD     2,Y
+        LDD     #0
+        SBCD    ,Y
+        STD     ,Y
+        RTS
+*===== llcom
+___llcom_s
+        COM     2,S
+        COM     3,S
+        COM     4,S
+        COM     5,S
+        COM     6,S
+        COM     7,S
+        COM     8,S
+        COM     9,S
+        RTS
+*===== llcmp
+* stack = ret, b(8), a(8) -> D = -1 (a<b), 0, 1, both popped
+___llcmp_s
+        LDD     10,S
+        CMPD    2,S
+        BLT     llc_lt
+        BGT     llc_gt
+llc_lo  LDD     12,S
+        CMPD    4,S
+        BNE     llc_u
+        LDD     14,S
+        CMPD    6,S
+        BNE     llc_u
+        LDD     16,S
+        CMPD    8,S
+        BNE     llc_u
+        CLRD
+        BRA     llc_ret
+llc_u   BLO     llc_lt
+llc_gt  LDD     #1
+        BRA     llc_ret
+llc_lt  LDD     #-1
+llc_ret PULS    X
+        LEAS    16,S
+        JMP     ,X
+___ullcmp_s
+        LDD     10,S
+        CMPD    2,S
+        BLO     llc_lt
+        BHI     llc_gt
+        BRA     llc_lo
+*===== llshift
+* shifts: D = count, value on the stack is shifted in place
+___llshl_s
+        LEAX    2,S
+        ANDB    #63
+        STB     ll_cnt
+llsl1   LDB     ll_cnt
+        CMPB    #8
+        BLO     llsl2
+        LDD     1,X
+        STD     ,X
+        LDD     3,X
+        STD     2,X
+        LDD     5,X
+        STD     4,X
+        LDA     7,X
+        STA     6,X
+        CLR     7,X
+        LDB     ll_cnt
+        SUBB    #8
+        STB     ll_cnt
+        BRA     llsl1
+llsl2   TSTB
+        BEQ     llsl4
+llsl3   LDQ     4,X
+        ADDR    W,W
+        ROLD
+        STQ     4,X
+        LDQ     ,X
+        ROLW
+        ROLD
+        STQ     ,X
+        DEC     ll_cnt
+        BNE     llsl3
+llsl4   RTS
+___llshr_s
+        CLR     ll_fill
+        BRA     llsr0
+___llsar_s
+        CLR     ll_fill
+        TST     2,S
+        BPL     llsr0
+        COM     ll_fill
+llsr0   LEAX    2,S
+        ANDB    #63
+        STB     ll_cnt
+llsr1   LDB     ll_cnt
+        CMPB    #8
+        BLO     llsr2
+        LDD     5,X
+        STD     6,X
+        LDD     3,X
+        STD     4,X
+        LDD     1,X
+        STD     2,X
+        LDA     ,X
+        STA     1,X
+        LDA     ll_fill
+        STA     ,X
+        LDB     ll_cnt
+        SUBB    #8
+        STB     ll_cnt
+        BRA     llsr1
+llsr2   TSTB
+        BEQ     llsr4
+llsr3   LDA     ll_fill
+        LSLA                    ; carry = fill bit
+        LDQ     ,X
+        RORD
+        RORW
+        STQ     ,X
+        LDQ     4,X
+        RORD
+        RORW
+        STQ     4,X
+        DEC     ll_cnt
+        BNE     llsr3
+llsr4   RTS
+ll_cnt  RMB     1
+ll_fill RMB     1
+*===== llmd
+* multiplication and division
+LLA     RMB     8               ; multiplicand / dividend / quotient
+LLB     RMB     8               ; multiplier / divisor
+LLR     RMB     8               ; remainder
+ll_n    RMB     1
+ll_sq   RMB     1               ; sign of the quotient
+ll_sr   RMB     1               ; sign of the remainder
+
+* X -> b(8), a(8): copy a to LLA, b to LLB
+ll_setup
+        PSHS    X
+        LDY     #LLB
+        JSR     ll_cp8
+        PULS    X
+        LEAX    8,X
+        LDY     #LLA
+        JMP     ll_cp8
+
+___llmul_s
+        LEAX    2,S
+        BSR     ll_setup
+        CLRD
+        STD     10,S
+        STD     12,S
+        STD     14,S
+        STD     16,S
+        LDA     #64
+        STA     ll_n
+llm1    LDQ     LLB             ; LLB >>= 1
+        LSRD
+        RORW
+        STQ     LLB
+        LDQ     LLB+4
+        RORD
+        RORW
+        STQ     LLB+4
+        BCC     llm2
+        LDD     16,S            ; result += LLA
+        ADDD    LLA+6
+        STD     16,S
+        LDD     14,S
+        ADCD    LLA+4
+        STD     14,S
+        LDD     12,S
+        ADCD    LLA+2
+        STD     12,S
+        LDD     10,S
+        ADCD    LLA
+        STD     10,S
+llm2    LDQ     LLA+4           ; LLA <<= 1
+        ADDR    W,W
+        ROLD
+        STQ     LLA+4
+        LDQ     LLA
+        ROLW
+        ROLD
+        STQ     LLA
+        DEC     ll_n
+        BNE     llm1
+        JMP     ll_pop8
+
+* unsigned LLA / LLB -> quotient LLA, remainder LLR
+ll_udiv CLRD
+        STD     LLR
+        STD     LLR+2
+        STD     LLR+4
+        STD     LLR+6
+        LDA     #64
+        STA     ll_n
+lld1    LDQ     LLA+4           ; LLA <<= 1
+        ADDR    W,W
+        ROLD
+        STQ     LLA+4
+        LDQ     LLA
+        ROLW
+        ROLD
+        STQ     LLA
+        LDQ     LLR+4           ; LLR = LLR << 1 | carry
+        ROLW
+        ROLD
+        STQ     LLR+4
+        LDQ     LLR
+        ROLW
+        ROLD
+        STQ     LLR
+        BCS     lld3
+        LDD     LLR
+        CMPD    LLB
+        BHI     lld3
+        BLO     lld4
+        LDD     LLR+2
+        CMPD    LLB+2
+        BHI     lld3
+        BLO     lld4
+        LDD     LLR+4
+        CMPD    LLB+4
+        BHI     lld3
+        BLO     lld4
+        LDD     LLR+6
+        CMPD    LLB+6
+        BLO     lld4
+lld3    LDD     LLR+6           ; LLR -= LLB
+        SUBD    LLB+6
+        STD     LLR+6
+        LDD     LLR+4
+        SBCD    LLB+4
+        STD     LLR+4
+        LDD     LLR+2
+        SBCD    LLB+2
+        STD     LLR+2
+        LDD     LLR
+        SBCD    LLB
+        STD     LLR
+        INC     LLA+7           ; quotient bit
+lld4    DEC     ll_n
+        BNE     lld1
+        RTS
+
+* signed setup: make operands positive, remember signs
+ll_ssetup
+        LDA     LLA
+        STA     ll_sr
+        EORA    LLB
+        STA     ll_sq
+        LDY     #LLA
+        TST     ,Y
+        BPL     llss1
+        JSR     ll_negy
+llss1   LDY     #LLB
+        TST     ,Y
+        BPL     llss2
+        JSR     ll_negy
+llss2   RTS
+
+___ulldiv_s
+        LEAX    2,S
+        BSR     ll_setup
+        BSR     ll_udiv
+llq_st  LDX     #LLA
+llr_st  LEAY    10,S
+        JSR     ll_cp8
+        JMP     ll_pop8
+___ullmod_s
+        LEAX    2,S
+        BSR     ll_setup
+        BSR     ll_udiv
+        LDX     #LLR
+        BRA     llr_st
+___lldiv_s
+        LEAX    2,S
+        BSR     ll_setup
+        BSR     ll_ssetup
+        JSR     ll_udiv
+        TST     ll_sq
+        BPL     llq_st
+        LDY     #LLA
+        JSR     ll_negy
+        BRA     llq_st
+___llmod_s
+        LEAX    2,S
+        BSR     ll_setup
+        BSR     ll_ssetup
+        JSR     ll_udiv
+        LDX     #LLR
+        TST     ll_sr
+        BPL     llr_st
+        LDY     #LLR
+        JSR     ll_negy
+        LDX     #LLR
+        BRA     llr_st
+*===== ll2d
+* long long on the stack -> double (in place)
+___ll2d_s
+        CLR     FPA
+        TST     2,S
+        BPL     ll2d1
+        LDA     #$80
+        STA     FPA
+        LEAY    2,S
+        JSR     ll_negy
+        BRA     ll2d1
+___ull2d_s
+        CLR     FPA
+ll2d1   LEAX    2,S
+        LDY     #FPA+3
+        JSR     ll_cp8
+        LDY     #FPA
+        JSR     fp_mzero
+        BNE     ll2d2
+        LEAX    2,S
+        CLRA
+        JMP     fp_zero
+ll2d2   LDA     FPA+3
+        BPL     ll2d3
+        LDD     #1
+        JSR     fp_shrj
+        LDD     #1086
+        BRA     ll2d4
+ll2d3   LDD     #1085
+ll2d4   STD     FPA+1
+        JSR     fp_norm
+        LEAX    2,S
+        JMP     fp_pack
+*===== d2ll
+* double on the stack -> long long (in place), truncated, saturated
+___d2ll_s
+        CLR     fp_j
+        BRA     lld2i
+___d2ull_s
+        LDA     #1
+        STA     fp_j
+lld2i   LEAX    2,S
+        LDY     #FPA
+        JSR     fp_unpack
+        CMPB    #2
+        BHS     lldi_ovf
+        TSTB
+        BEQ     lldi_z
+        LDD     FPA+1
+        SUBD    #1023
+        BLT     lldi_z
+        CMPD    #64
+        BHS     lldi_ovf
+        STD     fp_ze
+        LDD     #62
+        SUBD    fp_ze
+        BPL     lldi1
+        JSR     fp_shl1         ; exponent 63
+        BRA     lldi2
+lldi1   JSR     fp_shrn
+lldi2   TST     fp_j
+        BNE     lldi_u
+        LDA     FPA+3           ; signed: magnitude >= 2^63 ?
+        BPL     lldi_s1
+        TST     FPA
+        BPL     lldi_ovf
+        LDD     FPA+3
+        CMPD    #$8000
+        BNE     lldi_ovf
+        LDD     FPA+5
+        ORD     FPA+7
+        ORD     FPA+9
+        BNE     lldi_ovf
+        BRA     lldi_st
+lldi_s1 TST     FPA
+        BPL     lldi_st
+lldi_ng LDY     #FPA+3
+        JSR     ll_negy
+        BRA     lldi_st
+lldi_u  TST     FPA
+        BMI     lldi_ng
+lldi_st LDX     #FPA+3
+        LEAY    2,S
+        JMP     ll_cp8
+lldi_ovf
+        TST     fp_j
+        BNE     lldi_uo
+        LDA     FPA
+        BMI     lldi_mn
+        LDD     #$7FFF
+        STD     2,S
+        LDD     #$FFFF
+        BRA     lldi_f3
+lldi_mn LDD     #$8000
+        STD     2,S
+        CLRD
+        BRA     lldi_f3
+lldi_uo LDA     FPA
+        BMI     lldi_z
+        LDD     #$FFFF
+        BRA     lldi_f4
+lldi_z  CLRD
+lldi_f4 STD     2,S
+lldi_f3 STD     4,S
+        STD     6,S
+        STD     8,S
+        RTS

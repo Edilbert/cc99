@@ -1162,9 +1162,9 @@ static void gen_long_binary(Node *node)
                        node->kind == ND_MUL ? "_fmul_q" : node->kind == ND_DIV ? "_fdiv_q" : NULL;
       if (!fn) error_tok(node->tok, "invalid operands to floating point operation");
       fn_float = 1;
-      gen_expr(node->rhs);
+      gen_expr(node->lhs);      /* ROM library: left operand on the stack */
       push_q();
-      gen_expr(node->lhs);
+      gen_expr(node->rhs);
       call_helper(fn);
       return;
    }
@@ -1474,9 +1474,9 @@ static int gen_compare(Node *node, int *special, int *kind)
    if (c == V_LONG && SF(lhs->ty))
    {
       fn_float = 1;
-      gen_expr(rhs);
-      push_q();
       gen_expr(lhs);
+      push_q();
+      gen_expr(rhs);
       call_helper("_fcmp_q");
       *special = 1;
       return 0;
@@ -2800,7 +2800,7 @@ void codegen(Obj *prog, FILE *outfile, GenOpts *opts)
    fprintf(out, "ORG_ = $%04lX\n", opts->org);
    fprintf(out, "STACK_TOP = $%04lX\n", opts->stack_top);
    fprintf(out, "ROMOFF = %d\n", opts->rom_off);
-   fprintf(out, "MEM_TOP = $%04X\n", opts->rom_off ? 0xFE00 : 0x8000);
+   fprintf(out, "MEM_TOP = $%04X\n", opts->rom_off ? MEM_TOP_ROM_OFF : MEM_TOP_ROM_ON);
    if (opts->header)
    {
       emit("ORG ORG_-8");
@@ -2871,10 +2871,7 @@ void codegen(Obj *prog, FILE *outfile, GenOpts *opts)
    }
    emit_label("__end");
    /* code + data + bss must leave room for the stack */
-   if (opts->stack_top > 0x2000)
-      fprintf(out, "#if __end > STACK_TOP-512\n");
-   else
-      fprintf(out, "#if __end > MEM_TOP\n");
+   fprintf(out, "#if __end > MEM_TOP\n");
    fprintf(out, "#error program too large: code and data overlap the stack (see __end)\n");
    fprintf(out, "#endif\n");
    emit("END");

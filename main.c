@@ -47,9 +47,11 @@ static void usage(int status)
       "  -k             keep the .as9 file after assembling\n"
       "  -v             verbose\n"
       "  --org=ADDR     load address (default $2000)\n"
-      "  --stack=ADDR   initial stack pointer (default $1D00, with --rom-on $8000)\n"
-      "  --rom-on       keep the ROM $8000-$FDFF on (program below $8000)\n"
-      "  --short        double = float (32 bit), long long = long (not C99)\n"
+      "  --stack=ADDR   initial stack pointer, common RAM (default $1D00)\n"
+      "  --rom-on       keep the ROM $8000-$FAFF on (program below $8000)\n"
+      "  --double       C99 types: double 64 bit, long long 64 bit\n"
+      "                 (default: double = float, long long = long, using\n"
+      "                 the IEEE 754 library of the ROM)\n"
       "  --no-header    no Sparrow header / BASIC SYS line\n"
       "\n"
       "Output: Sparrow file, load with LOAD and start with RUN.\n",
@@ -101,6 +103,7 @@ static void parse_args(int argc, char **argv)
    gopts.org = 0x2000;
    gopts.stack_top = -1;
    gopts.rom_off = 1;
+   gopts.short_mode = 1;     /* double = float, see --double */
    gopts.header = 1;
    for (i = 1; i < argc; i++)
    {
@@ -128,15 +131,15 @@ static void parse_args(int argc, char **argv)
       else if (!strcmp(a, "--no-header")) gopts.header = 0;
       else if (!strcmp(a, "--rom-on")) gopts.rom_off = 0;
       else if (!strcmp(a, "--short")) gopts.short_mode = 1;
+      else if (!strcmp(a, "--double")) gopts.short_mode = 0;
       else if (a[0] == '-' && a[1]) { fprintf(stderr, "cc99: unknown option %s\n", a); usage(1); }
       else vec_push(&input_names, a);
 #undef ARG
    }
    if (input_names.len == 0) usage(1);
-   if (gopts.stack_top < 0) gopts.stack_top = gopts.rom_off ? 0x1D00 : 0x8000;
-   if (!((gopts.stack_top >= 0x200 && gopts.stack_top <= 0x1E00) ||
-         (gopts.stack_top >= 0x2200 && gopts.stack_top <= 0x8000)))
-      error("--stack: the stack must be in the common RAM ($0200-$1E00) or in bank 0 below $8000");
+   if (gopts.stack_top < 0) gopts.stack_top = DEFAULT_STACK_TOP;
+   if (gopts.stack_top < 0x200 || gopts.stack_top > 0x2000)
+      error("--stack: the stack must be in the common RAM ($0200-$2000)");
 }
 
 static void setup_macros(void)

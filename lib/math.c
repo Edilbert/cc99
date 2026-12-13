@@ -181,59 +181,14 @@ static double atan_poly(double x)
    return x - x * (s1 + s2);
 }
 
-#else  /* --short: double is IEEE single precision */
+#else  /* double = float: IEEE single precision, ROM library */
 
 typedef union { double d; unsigned long b; } fbits;
 static double bits_f(unsigned long b) { fbits u; u.b = b; return u.d; }
 static unsigned long f_bits(double d) { fbits u; u.d = d; return u.b; }
 
-static double make_inf(void) { return bits_f(0x7F800000UL); }
-static double make_nan(void) { return bits_f(0x7FC00000UL); }
 static int is_inf(double x) { return (f_bits(x) & 0x7FFFFFFFUL) == 0x7F800000UL; }
 double fabs(double x) { return bits_f(f_bits(x) & 0x7FFFFFFFUL); }
-
-double frexp(double value, int *exp)
-{
-   unsigned long u = f_bits(value);
-   int e = (int)((u >> 23) & 0xFF);
-   if (e == 0)
-   {
-      if ((u & 0x7FFFFFFFUL) == 0) { *exp = 0; return value; }
-      u = f_bits(value * 33554432.0);       /* 2^25 */
-      e = (int)((u >> 23) & 0xFF) - 25;
-   }
-   else if (e == 0xFF) { *exp = 0; return value; }
-   *exp = e - 126;
-   return bits_f((u & 0x807FFFFFUL) | 0x3F000000UL);
-}
-
-double ldexp(double x, int exp)
-{
-   unsigned long u;
-   int e;
-   if (x == 0 || x != x || is_inf(x)) return x;
-   u = f_bits(x);
-   e = (int)((u >> 23) & 0xFF);
-   if (e == 0)
-   {
-      u = f_bits(x * 33554432.0);
-      e = (int)((u >> 23) & 0xFF) - 25;
-   }
-   if (exp > 1000) exp = 1000;
-   if (exp < -1000) exp = -1000;
-   e += exp;
-   if (e >= 0xFF)
-   {
-      errno = ERANGE;
-      return (u & 0x80000000UL) ? -make_inf() : make_inf();
-   }
-   if (e <= 0)
-   {
-      if (e < -25) { errno = ERANGE; return (u & 0x80000000UL) ? -0.0 : 0.0; }
-      return bits_f((u & 0x807FFFFFUL) | ((unsigned long)(e + 25) << 23)) / 33554432.0;
-   }
-   return bits_f((u & 0x807FFFFFUL) | ((unsigned long)e << 23));
-}
 
 static double trunc_(double x)
 {
@@ -244,50 +199,29 @@ static double trunc_(double x)
    return bits_f(u & ~((1UL << (23 - e)) - 1));
 }
 
-#define EXP_MAX   88.7228
-#define EXP_MIN   (-103.98)
-#define SQRT_STEPS 2
-#define LN2_HI  6.9313812256e-01
-#define LN2_LO  9.0580006145e-06
-/* pi/2 in three parts (12 + 12 + 24 bits) */
-#define PIO2_1  1.57080078125
-#define PIO2_2  -4.410743713378906e-06
-#define PIO2_3  -4.371138828673793e-08
+/* IEEE 754 library of the ROM (ROM bank 1), see romfp.as9 */
+double __rfp1(double x, int entry);
+double __rfp2(double x, double y, int entry);
+double __rldexp(double x, int n);
+double __rfrexp(double x, int *e);
+#define IEEE_FMOD   0x8808
+#define IEEE_POW    0x8810
+#define IEEE_ATAN2  0x8812
+#define IEEE_SQR    0x881A
+#define IEEE_SIN    0x881E
+#define IEEE_COS    0x8820
+#define IEEE_TAN    0x8822
+#define IEEE_ASIN   0x8824
+#define IEEE_ACOS   0x8826
+#define IEEE_ATAN   0x8828
+#define IEEE_LN     0x8836
+#define IEEE_LOG    0x8838
+#define IEEE_SINH   0x8842
+#define IEEE_COSH   0x8844
+#define IEEE_TANH   0x8846
 
-static double sin_poly(double x)
-{
-   double z = x * x;
-   return x + x * z * (-0.166666641831398 + z * (0.008332748897373676 + z * -0.00019587950373534113));
-}
-
-static double cos_poly(double x)
-{
-   double z = x * x;
-   return 1 - (0.5 * z - z * z * (0.0416666641831398 + z * (-0.001388830365613103 +
-                                                             z * 2.4547991415602155e-05)));
-}
-
-static double exp_poly(double r)
-{
-   return 1 + (r + r * r * (0.5 + r * (0.16666576266288757 + r * (0.041666463017463684 +
-                            r * (0.008363199420273304 + r * 0.0013933673035353422)))));
-}
-
-static double log_poly(double f)
-{
-   double s = f / (2 + f), z = s * s, w = z * z, hfsq = 0.5 * f * f;
-   double t1 = w * (0.40000972152 + w * 0.24279078841);
-   double t2 = z * (0.66666662693 + w * 0.28498786688);
-   return f - (hfsq - s * (hfsq + t1 + t2));
-}
-
-static double atan_poly(double x)
-{
-   double z = x * x, w = z * z;
-   double s1 = z * (3.3333328366e-01 + w * (1.4253635705e-01 + w * 6.1687607318e-02));
-   double s2 = w * (-1.9999158382e-01 + w * -1.0648017377e-01);
-   return x - x * (s1 + s2);
-}
+double frexp(double value, int *exp) { return __rfrexp(value, exp); }
+double ldexp(double x, int exp) { return __rldexp(x, exp); }
 
 #endif
 
@@ -327,6 +261,8 @@ double ceil(double x)
    if (t < x) t += 1;
    return t;
 }
+
+#ifndef __CC99_SHORT__
 
 double fmod(double x, double y)
 {
@@ -560,3 +496,31 @@ double tanh(double x)
    e = (e - 1) / (e + 1);
    return x < 0 ? -e : e;
 }
+
+#else
+
+double fmod(double x, double y)   { return __rfp2(x, y, IEEE_FMOD); }
+double sqrt(double x)             { return __rfp1(x, IEEE_SQR); }
+double exp(double x)              { return __rfp1(x, 0x883C); }
+double log(double x)              { return __rfp1(x, IEEE_LN); }
+double log10(double x)            { return __rfp1(x, IEEE_LOG); }
+double sin(double x)              { return __rfp1(x, IEEE_SIN); }
+double cos(double x)              { return __rfp1(x, IEEE_COS); }
+double tan(double x)              { return __rfp1(x, IEEE_TAN); }
+double asin(double x)             { return __rfp1(x, IEEE_ASIN); }
+double acos(double x)             { return __rfp1(x, IEEE_ACOS); }
+double atan(double x)             { return __rfp1(x, IEEE_ATAN); }
+double atan2(double y, double x)  { return __rfp2(y, x, IEEE_ATAN2); }
+double sinh(double x)             { return __rfp1(x, IEEE_SINH); }
+double cosh(double x)             { return __rfp1(x, IEEE_COSH); }
+double tanh(double x)             { return __rfp1(x, IEEE_TANH); }
+
+double pow(double x, double y)
+{
+   /* C99 special cases the ROM may treat differently */
+   if (y == 0) return 1;
+   if (x == 1) return 1;
+   return __rfp2(x, y, IEEE_POW);
+}
+
+#endif

@@ -81,9 +81,10 @@ BS9 die Sparrow-Datei schreiben.
 | `-k` | `.as9`, `.ls9` und `.sym` nach dem Assemblieren behalten |
 | `-v` | Aufruf von BS9 anzeigen |
 | `--org=ADR` | Ladeadresse (Voreinstellung `$2000`) |
-| `--stack=ADR` | Anfangswert des Stackzeigers (Voreinstellung `$1D00`, mit `--rom-on` `$8000`) |
+| `--stack=ADR` | Anfangswert des Stackzeigers im gemeinsamen RAM `$0200-$2000` (Voreinstellung `$1D00`, Konstante `DEFAULT_STACK_TOP` in `cc99.h`) |
 | `--rom-on` | ROM eingeschaltet lassen: Programm, Daten und Heap unter `$8000` |
-| `--short` | `double` = `float`, `long long` = `long` (nicht C99, siehe Abschnitt 7) |
+| `--double` | `double` = IEEE double (8 Bytes), `long long` = 64 Bit (C99, siehe Abschnitt 7) |
+| `--short` | `double` = `float`, `long long` = `long` (Voreinstellung, nicht C99) |
 | `--no-header` | Kein Sparrow-Kopf und keine BASIC-Zeile, reine Binärdatei |
 | `--version` | Version anzeigen |
 
@@ -138,6 +139,16 @@ Einsprung liegt dann an der Ladeadresse.
 
 ## 4. Speicheraufteilung
 
+CC99 braucht das **Sparrow09-ROM v6** (`software/ROM` ab Dezember
+2026). Die Programme benutzen nur dessen dokumentierte Schnittstelle:
+die BIOS-Funktionen über `SWI2`, die Schattenbytes und CPLD-Register
+zum Umschalten des ROMs (`software/ROM/api.as9`), den Vektor
+`K_FPCALL` (`$FFDA`) und die Adresstabelle der IEEE-754-Bibliothek in
+ROM-Bank 1 (`$8800`). Sie hängen deshalb nicht von der ROM-Version ab,
+solange diese Schnittstelle gleich bleibt. Ältere ROMs (v4) werden
+nicht unterstützt: Der Startcode prüft die Sprungtabellen und bricht
+mit der Meldung `THIS PROGRAM NEEDS THE SPARROW09 V6 ROM` ab.
+
 ```
 $0000-$1FFF  gemeinsames RAM: BIOS, BASIC, Puffer
   $1300-$1CFF  C-Stack (wächst ab $1D00 nach unten, --stack)
@@ -151,57 +162,54 @@ __eop        Ende der Datei
              nicht initialisierte Daten (beim Start gelöscht)
 __end        Beginn des Heaps (malloc), wächst nach oben
    ...
-$FDFF        Ende des Heaps
-$FE00-$FEFF  E/A
-$FF00-$FFFF  gemeinsames ROM (Vektoren, K_SETOPR, Interrupt-Trampoline)
+$FAFF        Ende des Heaps
+$FB00-$FBFF  E/A
+$FC00-$FFFF  gemeinsames ROM (Vektoren, FP_Call, Interruptbehandlung)
 ```
 
-Der Startcode schaltet das ROM `$8000-$FDFF` ab. Ein Programm hat
-deshalb **55,5 KB** (`$2000-$FDFF`, 56832 Bytes) für Code, Daten und
+Der Startcode schaltet das ROM `$8000-$FAFF` ab. Ein Programm hat
+deshalb **54,25 KB** (`$2000-$FAFF`, 55552 Bytes) für Code, Daten und
 Heap; der Stack liegt im gemeinsamen RAM (2,5 KB). Der Startcode
 
 1. rettet die BASIC-Register und den BASIC-Stackzeiger,
 2. setzt den C-Stack auf `STACK_TOP`,
-3. schaltet das ROM mit `K_SETOPR` ab (`JSR [$FFE0]`, A = `$20`:
-   Bank 0, ROM aus; `BIOS_OPR` = `$20`),
-4. löscht die nicht initialisierten Daten,
-5. ruft `main(0, NULL)` und danach `exit()` auf; `exit()` schaltet das
-   ROM wieder ein (`K_SETOPR` mit A = 0), bevor es zu BASIC zurückkehrt.
+3. prüft, ob das ROM v6 vorhanden ist (Sprungtabelle von Bank 0 bei
+   `$800F`, Vektor `K_FPCALL`),
+4. schaltet das ROM so ab, wie es `api.as9` beschreibt (`V6_ROMEN` = 0,
+   Schreiben auf `CPLD_ROM_OFF`, Interrupts gesperrt),
+5. löscht die nicht initialisierten Daten,
+6. ruft `main(0, NULL)` und danach `exit()` auf; `exit()` schaltet das
+   ROM wieder ein (`V6_ROMEN` = 1, `CPLD_ROM_ON`), bevor es zu BASIC
+   zurückkehrt.
 
-Dazu wird das ROM mit dem Schattenregister `BIOS_OPR` und dem Vektor
-`K_SETOPR` gebraucht (`software/ROM` ab November 2026). Seine
-Trampoline für Interrupts und `SWI2` im gemeinsamen ROM retten die
-Speicherbelegung, schalten für die Behandlung das ROM ein und stellen
-danach die alte Belegung wieder her. Die Interrupts bleiben deshalb
-eingeschaltet, und BIOS-Aufrufe funktionieren auch bei abgeschaltetem
-ROM. Mit einem älteren ROM lässt der Startcode das ROM eingeschaltet;
-Programme, die oberhalb von `$8000` enden, brechen dann mit der Meldung
-`PROGRAM NEEDS THE ROM WITH K_SETOPR (ROM OFF)` ab, kleinere laufen wie
-mit `--rom-on` (Heap bis `$7FFF`).
+Interruptbehandlung und `SWI2`-BIOS des ROMs v6 retten die
+Speicherbelegung, schalten das ROM ein und stellen danach die alte
+Belegung wieder her. Die Interrupts bleiben deshalb eingeschaltet, und
+BIOS-Aufrufe funktionieren auch bei abgeschaltetem ROM. Dasselbe gilt
+für die IEEE-754-Bibliothek: `FP_Call` blendet ROM-Bank 1 ein, ruft die
+Routine auf und stellt die Bankbelegung wieder her; sie darf deshalb
+aus Code an beliebiger Stelle in `$2000-$FAFF` aufgerufen werden.
 
-**Der Stack muss auch bei eingeschaltetem ROM sichtbar sein:** Eine
-Interrupt-Routine oder ein BIOS-Aufruf läuft auf dem Stack des
-Programms bei eingeschaltetem ROM. Der Stack muss deshalb im
-gemeinsamen RAM (`$0200-$1E00`) oder in Bank 0 unter `$8000` liegen,
-nie bei `$8000-$FDFF`; andere Werte für `--stack` weist CC99 ab. Die
-Voreinstellung `$1D00` benutzt den Bereich `$1300-$1CFF`, den BIOS und
-BASIC nicht belegen (FCBs bei `$1200-$12FF`, BASIC-Stack ab `$1FFF`
-abwärts). Programme, die mehr als 2,5 KB Stack brauchen (tiefe
-Rekursion, große lokale Felder, VLAs), können den Stack in Bank 0
-legen, z.B. `--stack=$8000`: Code, Daten und Heap müssen dann 512 Bytes
-unter dem Stack enden.
+**Der Stack muss im gemeinsamen RAM liegen** (`$0200-$2000`):
+Interrupt-Routinen, BIOS-Aufrufe und die Gleitkommabibliothek laufen
+auf dem Stack des Programms bei eingeschaltetem ROM. Andere Werte für
+`--stack` weist CC99 ab. Die Voreinstellung `$1D00` benutzt den Bereich
+`$1300-$1CFF`, den BIOS und BASIC nicht belegen (FCBs bei
+`$1200-$12FF`, BASIC-Stack ab `$1FFF` abwärts). Die Voreinstellung ist
+die Konstante `DEFAULT_STACK_TOP` in `cc99.h`; das Speicherende steht
+in `MEM_TOP_ROM_OFF` (`$FB00`) und `MEM_TOP_ROM_ON` (`$8000`).
 
-`--rom-on` ergibt die Aufteilung von CC9: Das ROM bleibt eingeschaltet,
-der Stack beginnt bei `$8000`, und Code, Daten, Heap und Stack teilen
+`--rom-on` lässt das ROM eingeschaltet: Code, Daten und Heap teilen
 sich **24 KB** (`$2000-$7FFF`). Das ist für Programme nötig, die
-Routinen im abschaltbaren ROM (`$8000-$FDFF`) direkt mit `JSR` aufrufen.
+Routinen im abschaltbaren ROM (`$8000-$FAFF`) direkt mit `JSR`
+aufrufen.
 
-**BIOS-Aufrufe:** Das BIOS schaltet RAM-Bänke um; die Bibliothek ruft
-es auf dem BASIC-Stack im gemeinsamen RAM auf. Bei abgeschaltetem ROM
-dürfen Daten, die einer BIOS-Funktion über ihre Adresse übergeben
-werden (z.B. die Zeichenkette für `PUTS`), nicht bei `$8000-$FDFF`
-liegen: Das BIOS liest sie bei eingeschaltetem ROM. `PEEK`/`POKE` auf
-`$8000-$FDFF` greifen auf das RAM zu.
+**BIOS- und Bibliotheksaufrufe:** Daten, die einer BIOS-Funktion (z.B.
+die Zeichenkette für `PUTS`) oder der IEEE-Bibliothek (`ATOF`,
+`FDIGITS`) über ihre Adresse übergeben werden, müssen unter `$8000`
+liegen, weil die Routine bei eingeschaltetem ROM läuft; die
+C-Bibliothek kopiert solche Daten auf den Stack. `PEEK`/`POKE` auf
+`$8000-$FAFF` greifen auf das RAM zu.
 
 ---
 
@@ -271,7 +279,7 @@ C99:
 | `__CC99__` | 1 |
 | `__SPARROW09__`, `__6309__`, `__6809__`, `__BIG_ENDIAN__` | 1 |
 | `__CHAR_UNSIGNED__` | 1, nur mit `-funsigned-char` |
-| `__CC99_SHORT__` | 1, nur mit `--short` |
+| `__CC99_SHORT__` | 1, außer mit `--double` |
 
 ### Erweiterungen
 
@@ -335,6 +343,12 @@ Eine Division durch 0 löst die Ausnahme der CPU aus (Monitor).
 
 ## 7. Gleitkomma
 
+CC99 hat zwei Gleitkomma-Modi. **In der Voreinstellung** ist `double`
+dasselbe wie `float` (einfache Genauigkeit), und die IEEE-754-Bibliothek
+im ROM des Sparrow09 rechnet; dieser Modus ist am Ende dieses
+Abschnitts beschrieben. Mit **`--double`** hat `double` 8 Bytes, wie
+C99 es verlangt:
+
 `float` und `double` sind IEEE-754-Zahlen. Die Grundrechenarten,
 Vergleiche und Umwandlungen sind in Assembler geschrieben
 (`lib/float.as9`) und runden genau nach IEEE 754 (round to nearest
@@ -382,16 +396,19 @@ Klassifizierungsmakros (`fpclassify`, `isnan`, `isinf`, `signbit`, …),
 vorhanden. Alle Funktionen gibt es auch in den Fassungen mit `f` und
 `l`; sie rechnen in `double`.
 
-### `--short`: einfache Genauigkeit und 32-Bit-`long long`
+### Voreinstellung: einfache Genauigkeit aus dem ROM, 32-Bit-`long long`
 
-Mit `--short` sind `double` und `long double` derselbe Typ wie `float`
-(IEEE 754 binary32, `sizeof` 4), und `long long` ist derselbe Typ wie
-`long` (32 Bit). Die komplexen Typen ändern sich entsprechend
-(`double _Complex` hat 8 Bytes). Das entspricht nicht C99 (dort hat
-`double` mindestens 10 Dezimalstellen und `long long` mindestens
-64 Bit), aber die Programme werden schneller und brauchen weniger
-Speicher für ihre Daten. Das Makro `__CC99_SHORT__` ist definiert, und
-die Header passen sich an: `DBL_DIG` ist 6, `DBL_MAX` etwa 3,4e38,
+In der Voreinstellung (`--short`) sind `double` und `long double`
+derselbe Typ wie `float` (IEEE 754 binary32, `sizeof` 4), und
+`long long` ist derselbe Typ wie `long` (32 Bit). Die komplexen Typen
+ändern sich entsprechend (`double _Complex` hat 8 Bytes). Das
+entspricht nicht C99 (dort hat `double` mindestens 10 Dezimalstellen
+und `long long` mindestens 64 Bit), aber die Programme werden deutlich
+kleiner und schneller. Mit **`--double`** benutzt CC99 echte
+8-Byte-`double` und 64-Bit-`long long` wie oben beschrieben.
+
+In der Voreinstellung ist das Makro `__CC99_SHORT__` definiert, und die
+Header passen sich an: `DBL_DIG` ist 6, `DBL_MAX` etwa 3,4e38,
 `LLONG_MAX` ist `LONG_MAX`, `int64_t` und `uint64_t` gibt es nicht,
 `%lld` liest ein `long`.
 
@@ -399,37 +416,46 @@ die Header passen sich an: `DBL_DIG` ist 6, `DBL_MAX` etwa 3,4e38,
   8 Bytes auf dem Stack) und werden mit 4 Bytes übergeben,
   zurückgegeben und gespeichert. Gleitkommakonstanten ohne Endung sind
   `float`.
-* Die Arithmetik ist eine eigene Bibliothek für einfache Genauigkeit
-  (`lib/sfloat.as9`), ebenfalls bitgenau (Rundung zur nächsten geraden
-  Zahl, denormalisierte Zahlen, Unendlich, NaN); geprüft mit
-  Zufallstestvektoren gegen numpy.
-* Die mathematischen Funktionen benutzen kürzere, für einfache
-  Genauigkeit angepasste Polynome (genau auf eine Einheit der letzten
-  Stelle).
-* `printf` gibt den exakten Dezimalwert einer Zahl aus (bei jeder
-  Genauigkeit richtig gerundet), `strtod` und `scanf` runden richtig;
-  beides ist gegen die GNU C-Bibliothek geprüft.
-* Das ganze Programm einschließlich der Bibliothek wird mit `--short`
+* **Alle Gleitkommaoperationen benutzen die IEEE-754-Bibliothek des
+  ROMs** (ROM-Bank 1), aufgerufen über `JSR [K_FPCALL]` und die
+  Adresstabelle bei `$8800` (`lib/romfp.as9`): die vier
+  Grundrechenarten, Vergleiche, Umwandlungen, `sqrt`, `fmod`, `sin`,
+  `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `exp`, `log`,
+  `log10`, `pow`, `sinh`, `cosh`, `tanh`, `ldexp` und `frexp`.
+  Arithmetik, `sqrt`, `fmod` und die Umwandlungen runden exakt; die
+  übrigen Funktionen wurden mit exakten Werten (mpmath) verglichen und
+  waren in allen Testfällen richtig gerundet (die ROM-Dokumentation
+  sichert etwa eine Einheit der letzten Stelle zu). `errno` wird bei
+  einem NaN-Ergebnis auf `EDOM`, bei einem unendlichen auf `ERANGE`
+  gesetzt. `floor`, `ceil`, `modf`, `fabs` und die C99-Funktionen sind
+  in C geschrieben.
+* `printf` benutzt `FDIGITS` des ROMs: Höchstens **9 signifikante
+  Stellen** werden richtig gerundet ausgegeben, weitere Stellen als
+  Nullen (`%.12e` von `0.1f` ergibt `1.000000000000e-01`, nicht
+  `1.000000014901e-01`). `strtod`, `atof` und `scanf` benutzen `ATOF`
+  des ROMs (richtig gerundet); Hexadezimalzahlen, `INF` und `NAN(...)`
+  werden in C behandelt.
+* Das ganze Programm einschließlich der Bibliothek wird im selben Modus
   übersetzt; Code beider Modi lässt sich nicht mischen (CC99 übersetzt
   die Bibliothek ohnehin immer zusammen mit dem Programm).
 
-Geschwindigkeit (ausgeführte Befehle in Specht):
+Geschwindigkeit (ausgeführte Befehle in Specht, mit Aufruf):
 
-| Operation | `double` | `--short` |
+| Operation | `--double` | Voreinstellung (ROM) |
 |---|---|---|
-| Addition | 294 | 157 |
-| Multiplikation | 965 | 174 |
-| Division | 2786 | 587 |
-| `sin` | 13 700 | 4 200 |
-| `exp` | 17 700 | 5 600 |
-| `log` | 22 400 | 6 900 |
-| `sqrt` | 19 900 | 4 700 |
+| Addition | 294 | 160 |
+| Multiplikation | 965 | 184 |
+| Division | 2786 | 634 |
+| `sin` | 13 700 | 2 300 |
+| `exp` | 17 700 | 2 900 |
+| `log` | 22 400 | 2 200 |
+| `sqrt` | 19 900 | 1 900 |
 
-`examples/mandel.c` braucht mit `double` 90 Millionen Befehle, mit
-`--short` 27 Millionen. Der Code der Gleitkommabibliothek ist in beiden
-Modi etwa gleich groß; Speicher sparen die Daten (4 statt 8 Bytes pro
-Wert) und bei `long long` die kleinere Laufzeitbibliothek
-(`tests/c/t_llong.c` braucht normal 14,5 KB, mit `--short` 10,5 KB).
+`examples/mandel.c` braucht mit `--double` 90 Millionen Befehle, in der
+Voreinstellung 38 Millionen. Weil die Bibliothek im ROM liegt, braucht
+ein Programm mit `printf("%g")` und einer Multiplikation 6,9 KB
+(10,6 KB mit `--double`), eines mit `atof`, `sin`, `sqrt`, `exp` und
+`printf` 9,8 KB (17,8 KB mit der Einfach-Bibliothek von CC99 1.0).
 
 ---
 
@@ -477,9 +503,8 @@ Funktionen für den Sparrow09.
 ### Speicher
 
 `malloc`, `calloc`, `realloc` und `free` verwalten den Bereich
-zwischen dem Programmende (`__end`) und `$FDFF` (mit `--rom-on` oder
-einem älteren ROM `$7FFF`). Liegt der Stack in Bank 0 über dem Heap,
-bleiben zu ihm hin mindestens 512 Bytes frei.
+zwischen dem Programmende (`__end`) und `$FAFF` (mit `--rom-on`
+`$7FFF`).
 
 ### Zeit
 
@@ -593,8 +618,9 @@ wenn sie vom Programm benutzt werden.
 ### Laufzeitbibliothek in Assembler
 
 `lib/runtime.as9` (Start, 16/32-Bit-Arithmetik, `setjmp`, BIOS),
-`lib/llong.as9` (64-Bit-Arithmetik), `lib/sfloat.as9` (einfache
-Genauigkeit für `--short`) und `lib/float.as9` (Gleitkomma)
+`lib/llong.as9` (64-Bit-Arithmetik), `lib/romfp.as9` (Anbindung der
+IEEE-754-Bibliothek des ROMs) und `lib/float.as9` (Gleitkomma für
+`--double`)
 bestehen aus Einheiten, die durch Zeilen
 `*=====` getrennt sind. Eine Einheit wird nur gebunden, wenn eine ihrer
 Marken benutzt wird. Weitere `.as9`-Dateien im Bibliotheksverzeichnis
@@ -604,7 +630,7 @@ werden ebenso behandelt.
 
 ## 10. Programmgröße und Optimierung
 
-Da nur 55,5 KB zur Verfügung stehen (24 KB mit `--rom-on`), achtet CC99
+Da nur 54,25 KB zur Verfügung stehen (24 KB mit `--rom-on`), achtet CC99
 auf die Codegröße:
 
 * **Nur Benutztes wird gebunden:** Ausgehend vom Startcode nimmt CC99
@@ -617,13 +643,13 @@ auf die Codegröße:
   Vergleichsbefehle und toten Code (`-O0` schaltet ihn ab).
 * BS9 kürzt lange Sprünge und `JSR` automatisch.
 
-Richtwerte: `printf("%d")` ergibt etwa 4 KB, mit `%lld` etwa 5 KB, ein
-Programm mit `printf` und Gleitkommarechnung etwa 10,5 KB; die
-Gleitkomma-Grundrechenarten selbst belegen etwa 2 KB, die
-`long long`-Operationen bis zu 1 KB.
+Richtwerte: `printf("%d")` ergibt etwa 4 KB, ein Programm mit `printf`
+und Gleitkommarechnung etwa 7 KB (10,6 KB mit `--double`; dort belegen
+die Gleitkomma-Grundrechenarten selbst etwa 2 KB, die
+`long long`-Operationen bis zu 1 KB).
 
-Enden Code und Daten oberhalb von `$FDFF` (bei einem Stack in Bank 0:
-weniger als 512 Bytes unter dem Stack), bricht der Compiler mit der
+Enden Code und Daten oberhalb von `$FAFF` (`$7FFF` mit `--rom-on`),
+bricht der Compiler mit der
 Meldung `program too large` (von BS9) ab. Ob der Stack
 zur Laufzeit reicht, hängt vom Programm ab.
 
@@ -682,14 +708,15 @@ make test                 # tests/run_tests.sh
 CTS=/pfad/zu/c-testsuite make test
 ```
 
-`tests/run_tests.sh` übersetzt die Programme in `tests/c` (und die in
-`tests/short` mit `--short`), lässt sie in Specht laufen und vergleicht
+`tests/run_tests.sh` übersetzt die Programme in `tests/c` mit
+`--double` und die in `tests/short` in der Voreinstellung, lässt sie in Specht laufen und vergleicht
 die Ausgabe. Mit Python und numpy werden zusätzlich zufällige
-IEEE-Testvektoren für alle Gleitkommaoperationen (doppelte und, für
-`--short`, einfache Genauigkeit) erzeugt und geprüft, mit Python zufällige Testvektoren für alle
+IEEE-Testvektoren für alle Gleitkommaoperationen (doppelte und, in der
+Voreinstellung, einfache Genauigkeit mit der ROM-Bibliothek) erzeugt und geprüft, mit Python zufällige Testvektoren für alle
 `long long`-Operationen (geprüft gegen die Ganzzahlarithmetik von
-Python). Mit `CTS` werden die C89- und C99-Tests der
-[c-testsuite](https://github.com/c-testsuite/c-testsuite) ausgeführt:
+Python). Specht muss dabei das ROM v6 benutzen (`sparrow.rom` und
+`sparrow.sym` aus `software/ROM`). Mit `CTS` werden die C89- und C99-Tests der
+[c-testsuite](https://github.com/c-testsuite/c-testsuite) mit `--double` ausgeführt:
 208 von 218 bestehen (42 von 43 C99-Tests); die übrigen setzen
 32-Bit-`int`, Dateien oder GNU-Erweiterungen (Anweisungsausdrücke)
 voraus.
@@ -713,8 +740,10 @@ voraus.
   1000 Symbole.
 * Die Gleitkomma-, `long long`- und Divisionsroutinen sind nicht
   reentrant (feste Arbeitsbereiche).
-* `printf` gibt bei mehr als 17 signifikanten Stellen Nullen aus, statt
-  die exakte Dezimaldarstellung der Binärzahl zu berechnen.
+* `printf` gibt bei mehr als 17 signifikanten Stellen (9 in der
+  Voreinstellung) Nullen aus, statt die exakte Dezimaldarstellung der
+  Binärzahl zu berechnen.
+* Nur das ROM v6 des Sparrow09 wird unterstützt.
 
 ### Beobachtungen an BS9, ROM und Specht
 
@@ -746,7 +775,7 @@ Beim Entwickeln sind folgende Punkte aufgefallen:
 | `parse.c` | Parser, Typprüfung, Konstantenauswertung, Initialisierer, VLA, Zerlegung komplexer Rechnungen |
 | `type.c` | Typen und übliche arithmetische Umwandlungen |
 | `codegen.c` | Codeerzeugung für den 6309, Peephole-Optimierer, Binden |
-| `lib/` | C-Bibliothek (C) und Laufzeit (`runtime.as9`, `llong.as9`, `float.as9`, `sfloat.as9`) |
+| `lib/` | C-Bibliothek (C) und Laufzeit (`runtime.as9`, `llong.as9`, `float.as9`, `romfp.as9`) |
 | `include/` | Header |
 | `tools/spechtrun` | Testprogramm mit Specht |
 | `tests/` | Regressionstests |

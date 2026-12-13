@@ -83,59 +83,30 @@ static void dsplit(double v, int *neg, int *exp2, unsigned long *hi, unsigned lo
    *lo = u.w.lo;
 }
 
-#else  /* --short: double is IEEE single precision */
+#else  /* double = float: digits from the IEEE 754 library of the ROM */
 
-#define NDIG 112                /* all digits of the exact value */
+#define NDIG 9                  /* FDIGITS gives up to 9 correctly rounded digits */
 
-/* x * 10^n */
-static double scale10(double x, int n)
-{
-   static const double tab[6] = { 1e1, 1e2, 1e4, 1e8, 1e16, 1e32 };
-   int i;
-   if (n < 0)
-   {
-      n = -n;
-      while (n >= 64) { x /= 1e32; x /= 1e32; n -= 64; }
-      for (i = 0; n && i < 6; i++, n >>= 1) if (n & 1) x /= tab[i];
-   }
-   else
-   {
-      while (n >= 64) { x *= 1e32; x *= 1e32; n -= 64; }
-      for (i = 0; n && i < 6; i++, n >>= 1) if (n & 1) x *= tab[i];
-   }
-   return x;
-}
+int __rfdig(double x, int n, char *buf);     /* romfp.as9, buf below $8000 */
+double __ratof(const char *s, char **end);
 
-/* exact decimal digits of v > 0 (m * 2^e as a decimal number) */
+static double cur_v;            /* value being formatted */
+static int cur_e;               /* its decimal exponent (9 digits) */
+
+/* 9 significant digits of v > 0, returns decimal exponent e: v = d.ddd * 10^e */
 static int digits17(double v, char *dig)
 {
-   static unsigned char d[NDIG + 8];   /* least significant digit first */
-   unsigned long bits, m;
-   int e2, n = 0, e10 = 0, i, k;
-   memcpy(&bits, &v, 4);
-   e2 = (int)((bits >> 23) & 0xFF);
-   m = bits & 0x7FFFFFUL;
-   if (e2) m |= 0x800000UL;
-   else e2 = 1;
-   e2 -= 150;                   /* v = m * 2^e2 */
-   while (m) { d[n++] = (unsigned char)(m % 10); m /= 10; }
-   for (; e2 > 0; e2--)
-   {
-      int c = 0;
-      for (i = 0; i < n; i++) { k = d[i] * 2 + c; d[i] = (unsigned char)(k % 10); c = k / 10; }
-      if (c) d[n++] = (unsigned char)c;
-   }
-   for (; e2 < 0; e2++)
-   {
-      int c = 0;
-      for (i = 0; i < n; i++) { k = d[i] * 5 + c; d[i] = (unsigned char)(k % 10); c = k / 10; }
-      if (c) d[n++] = (unsigned char)c;
-      e10--;
-   }
-   for (i = 0; i < NDIG; i++) dig[i] = (char)(i < n ? '0' + d[n - 1 - i] : '0');
+   char t[12];                  /* on the stack: common RAM */
+   int i;
+   cur_v = v;
+   cur_e = __rfdig(v, NDIG, t);
+   for (i = 0; i < NDIG; i++) dig[i] = t[i];
    dig[NDIG] = 0;
-   return n - 1 + e10;
+   return cur_e;
 }
+
+/* x * 10^n (only used by strtod for hexadecimal input: not needed) */
+#define scale10(x, n) (x)
 
 static void dsplit(double v, int *neg, int *exp2, unsigned long *hi, unsigned long *lo)
 {
@@ -161,157 +132,22 @@ static void dsplit(double v, int *neg, int *exp2, unsigned long *hi, unsigned lo
    *lo = (m & 7) << 29;
 }
 
-/* ---- exact decimal -> float conversion (big integers, 16 bit limbs) ---- */
-#define NL 26
-typedef struct { int n; unsigned short d[NL]; } big;
-
-static void bset(big *a, unsigned long v)
-{
-   a->n = 0;
-   while (v) { a->d[a->n++] = (unsigned short)v; v >>= 16; }
-}
-
-static void bmul(big *a, unsigned m, unsigned add)       /* a = a * m + add */
-{
-   unsigned long c = add;
-   int i;
-   for (i = 0; i < a->n; i++)
-   {
-      c += (unsigned long)a->d[i] * m;
-      a->d[i] = (unsigned short)c;
-      c >>= 16;
-   }
-   if (c && a->n < NL) a->d[a->n++] = (unsigned short)c;
-}
-
-static void bshl(big *a, int s)                         /* a <<= s */
-{
-   int w = s >> 4, b = s & 15, i;
-   if (!a->n) return;
-   if (w)
-   {
-      for (i = a->n - 1; i >= 0; i--) if (i + w < NL) a->d[i + w] = a->d[i];
-      for (i = 0; i < w; i++) a->d[i] = 0;
-      a->n += w;
-      if (a->n > NL) a->n = NL;
-   }
-   if (b)
-   {
-      unsigned long c = 0;
-      for (i = 0; i < a->n; i++)
-      {
-         c |= (unsigned long)a->d[i] << b;
-         a->d[i] = (unsigned short)c;
-         c >>= 16;
-      }
-      if (c && a->n < NL) a->d[a->n++] = (unsigned short)c;
-   }
-}
-
-static int bcmp_(const big *a, const big *b)
-{
-   int i;
-   if (a->n != b->n) return a->n < b->n ? -1 : 1;
-   for (i = a->n - 1; i >= 0; i--)
-      if (a->d[i] != b->d[i]) return a->d[i] < b->d[i] ? -1 : 1;
-   return 0;
-}
-
-static void bsub(big *a, const big *b)                  /* a -= b, a >= b */
-{
-   long c = 0;
-   int i;
-   for (i = 0; i < a->n; i++)
-   {
-      c += (long)a->d[i] - (i < b->n ? b->d[i] : 0);
-      a->d[i] = (unsigned short)c;
-      c = c < 0 ? -1 : 0;
-   }
-   while (a->n && !a->d[a->n - 1]) a->n--;
-}
-
-static int blen(const big *a)
-{
-   int n;
-   unsigned v;
-   if (!a->n) return 0;
-   n = (a->n - 1) * 16;
-   for (v = a->d[a->n - 1]; v; v >>= 1) n++;
-   return n;
-}
-
-/* q = floor(u * 2^s / v) for s >= 0 (else v * 2^-s), r = remainder;
-   returns q (at most 26 bits), *half = sign of 2r - v */
-static unsigned long bdiv(const big *u0, const big *v0, int s, int *half)
-{
-   static big u, v;
-   unsigned long q = 0;
-   int i, n;
-   u = *u0;
-   v = *v0;
-   if (s >= 0) bshl(&u, s);
-   else bshl(&v, -s);
-   /* number of quotient bits */
-   n = blen(&u) - blen(&v) + 1;
-   if (n < 0) n = 0;
-   bshl(&v, n);
-   for (i = 0; i <= n; i++)
-   {
-      q <<= 1;
-      if (bcmp_(&u, &v) >= 0) { bsub(&u, &v); q |= 1; }
-      if (i < n)
-      {
-         /* v >>= 1 */
-         int j;
-         for (j = 0; j < v.n; j++)
-            v.d[j] = (unsigned short)((v.d[j] >> 1) | (j + 1 < v.n ? (unsigned)v.d[j + 1] << 15 : 0));
-         while (v.n && !v.d[v.n - 1]) v.n--;
-      }
-   }
-   /* remainder u, divisor v (shifted back): compare 2u with v */
-   bshl(&u, 1);
-   *half = bcmp_(&u, &v);
-   return q;
-}
-
-/* digits (nd <= 40, no leading zeros) * 10^k, correctly rounded */
-static double dec_exact(const char *dig, int nd, int k)
-{
-   static big u, v;
-   unsigned long q, bits;
-   int s, E, half, i;
-   bset(&u, 0);
-   for (i = 0; i < nd; i++) { if (!u.n) bset(&u, (unsigned long)(dig[i] - '0')); else bmul(&u, 10, (unsigned)(dig[i] - '0')); }
-   if (!u.n) return 0;
-   bset(&v, 1);
-   if (k > 0) for (i = 0; i < k; i++) bmul(&u, 10, 0);
-   else for (i = 0; i < -k; i++) bmul(&v, 10, 0);
-   s = 24 - (blen(&u) - blen(&v));
-   q = bdiv(&u, &v, s, &half);
-   if (q >= 0x1000000UL) { s--; q = bdiv(&u, &v, s, &half); }
-   else if (q < 0x800000UL) { s++; q = bdiv(&u, &v, s, &half); }
-   E = 23 - s;                       /* value = q * 2^-s, q in [2^23, 2^24) */
-   if (E > 127) return HUGE_VAL;
-   if (E < -126)
-   {
-      s = 149;                       /* subnormal: q = value * 2^149 */
-      q = bdiv(&u, &v, s, &half);
-      E = -126;
-   }
-   if (half > 0 || (half == 0 && (q & 1))) q++;
-   if (q >= 0x1000000UL) { q >>= 1; E++; if (E > 127) return HUGE_VAL; }
-   if (q < 0x800000UL) bits = q;                       /* subnormal */
-   else bits = ((unsigned long)(E + 126) << 23) + q;   /* implicit bit adds 1 */
-   {
-      double d;
-      memcpy(&d, &bits, 4);
-      return d;
-   }
-}
-
 #endif
 
+
 /* round digit string of length n (keeping n digits) to m digits: returns carry */
+#ifdef __CC99_SHORT__
+/* round to m digits: ask the library again (no double rounding) */
+static int round_digits(char *dig, int m)
+{
+   char t[12];
+   int e2, i;
+   if (m >= NDIG || m <= 0) return 0;
+   e2 = __rfdig(cur_v, m, t);
+   for (i = 0; i < NDIG; i++) dig[i] = i < m ? t[i] : '0';
+   return e2 != cur_e;
+}
+#else
 static int round_digits(char *dig, int m)
 {
    int i, up;
@@ -342,6 +178,7 @@ static int round_digits(char *dig, int m)
    }
    return 0;
 }
+#endif
 
 static char *put_exp(char *p, int e, int conv)
 {
@@ -652,39 +489,20 @@ double strtod(const char *nptr, char **endptr)
    }
    if (endptr) *endptr = (char *)s;
 #ifdef __CC99_SHORT__
-   if (m != 0)
    {
-      if (m < 16777216.0 && e >= -10 && e <= 10)
-      {
-         /* exact mantissa and power of ten: one rounding */
-         double p = 1;
-         int k = e < 0 ? -e : e;
-         while (k--) p *= 10;
-         m = e < 0 ? m / p : m * p;
-      }
-      else
-      {
-         /* collect the significant digits again, convert exactly */
-         static char dg[42];
-         const char *t = mstart;
-         int nd = 0, k = 0, sticky = 0, dot = 0;
-         for (;; t++)
-         {
-            if (*t == '.' && !dot) { dot = 1; continue; }
-            if (!isdigit((unsigned char)*t)) break;
-            if (nd == 0 && *t == '0') { if (dot) k--; continue; }
-            if (nd < 40) { dg[nd++] = *t; if (dot) k--; }
-            else { if (*t != '0') sticky = 1; if (!dot) k++; }
-         }
-         if (sticky) { dg[nd++] = '1'; k--; }
-         k += e - edig;
-         if (k + nd > 40) m = HUGE_VAL;
-         else if (k + nd < -46) m = 0;
-         else m = dec_exact(dg, nd, k);
-      }
-      if (m == HUGE_VAL || m == 0) errno = ERANGE;
+      /* decimal number: correctly rounded by ATOF of the ROM library;
+         the text is copied to the stack (common RAM, below $8000) */
+      char buf[48], *e2;
+      int n = 0;
+      const char *t = mstart;
+      double r;
+      if (*t == '.') buf[n++] = '0';
+      while (t < s && n < 47) buf[n++] = *t++;
+      buf[n] = 0;
+      r = __ratof(buf, &e2);
+      if (m != 0 && (r == 0 || r == HUGE_VAL)) errno = ERANGE;
+      return neg ? -r : r;
    }
-   return neg ? -m : m;
 #endif
    if (m != 0)
    {

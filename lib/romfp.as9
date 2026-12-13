@@ -1,0 +1,198 @@
+*****************************************************************
+* cc99: single precision via the IEEE 754 library of the ROM    *
+* (Sparrow09 v6, ROM bank 1). Calls only through the documented *
+* vector K_FPCALL ($FFDA) and the address table at $8800:       *
+*       JSR [K_FPCALL]                                          *
+*       FDB IEEE_xxx                                            *
+* Library: left operand X:Y, right operand / argument Q,        *
+* result Q, carry set for an infinite / NaN result.             *
+* FP_Call keeps U (frame pointer) and restores the banking.     *
+*                                                               *
+* Compiler helpers (float values in Q like long):               *
+*   binary : stack = ret, a(4); Q = b -> Q = a op b, a popped   *
+*   compare: as binary, D = -1/0/1/2 (unordered)                *
+*****************************************************************
+*===== rfpdef
+K_FPCALL      = $FFDA
+IEEE_FADD     = $8800
+IEEE_FSUB     = $8802
+IEEE_FMUL     = $8804
+IEEE_FDIV     = $8806
+IEEE_FMOD     = $8808
+IEEE_FCMP     = $880A
+IEEE_INT      = $8850
+IEEE_FLOAT    = $8848
+IEEE_LDEXP    = $8856
+IEEE_FREXP    = $8858
+IEEE_ATOF     = $885A
+IEEE_FDIGITS  = $8862
+* return from a binary operation: pop the left operand
+rfp_pop PULS    X
+        LEAS    4,S
+        JMP     ,X
+*===== fadd
+___fadd_q
+        LDX     2,S
+        LDY     4,S
+        JSR     [K_FPCALL]
+        FDB     IEEE_FADD
+        JMP     rfp_pop
+*===== fsub
+___fsub_q
+        LDX     2,S
+        LDY     4,S
+        JSR     [K_FPCALL]
+        FDB     IEEE_FSUB
+        JMP     rfp_pop
+*===== fmul
+___fmul_q
+        LDX     2,S
+        LDY     4,S
+        JSR     [K_FPCALL]
+        FDB     IEEE_FMUL
+        JMP     rfp_pop
+*===== fdiv
+___fdiv_q
+        LDX     2,S
+        LDY     4,S
+        JSR     [K_FPCALL]
+        FDB     IEEE_FDIV
+        JMP     rfp_pop
+*===== fcmp
+___fcmp_q
+        LDX     2,S
+        LDY     4,S
+        JSR     [K_FPCALL]
+        FDB     IEEE_FCMP
+        TFR     W,D             ; -1, 0, 1 or 2
+        JMP     rfp_pop
+*===== l2f
+* long -> float
+___l2f_q
+        JSR     [K_FPCALL]
+        FDB     IEEE_FLOAT
+        RTS
+*===== ul2f
+* unsigned long -> float: values >= 2^31 are halved with a sticky bit
+___ul2f_q
+        TSTA
+        BPL     rul2
+        LSRD
+        RORW
+        BCC     rul1
+        PSHSW
+        PSHS    D
+        LDA     3,S
+        ORA     #1
+        STA     3,S
+        PULS    D
+        PULSW
+rul1    JSR     [K_FPCALL]
+        FDB     IEEE_FLOAT
+        LDX     #1
+        JSR     [K_FPCALL]
+        FDB     IEEE_LDEXP
+        RTS
+rul2    JSR     [K_FPCALL]
+        FDB     IEEE_FLOAT
+        RTS
+*===== f2l
+* float -> long (toward zero, saturated)
+___f2l_q
+        JSR     [K_FPCALL]
+        FDB     IEEE_INT
+        RTS
+*===== f2ul
+* float -> unsigned long
+___f2ul_q
+        CMPD    #$4F00          ; >= 2^31 ?
+        BLT     rfu1
+        TFR     D,X
+        TFR     W,Y
+        LDQ     #$4F000000
+        JSR     [K_FPCALL]
+        FDB     IEEE_FSUB
+        JSR     [K_FPCALL]
+        FDB     IEEE_INT
+        BCS     rfu2
+        ORA     #$80
+        RTS
+rfu2    LDQ     #$FFFFFFFF
+        RTS
+rfu1    JSR     [K_FPCALL]
+        FDB     IEEE_INT
+        RTS
+*===== rfpfun
+************************************************************
+* C functions of the library (math.c with double = float): *
+* float __rfp1(float x, int entry)          one argument   *
+* float __rfp2(float x, float y, int entry) two arguments  *
+* the table entry is patched into the FDB (code in RAM)    *
+* errno: EDOM for a NaN, ERANGE for an infinite result     *
+************************************************************
+___rfp1 LDD     6,S
+        STD     rfp1a
+        LDQ     2,S
+        JSR     [K_FPCALL]
+rfp1a   FDB     0
+        BRA     rfp_err
+___rfp2 LDD     10,S
+        STD     rfp2a
+        LDX     2,S
+        LDY     4,S
+        LDQ     6,S
+        JSR     [K_FPCALL]
+rfp2a   FDB     0
+rfp_err BCC     rfpe9
+        PSHSW
+        PSHS    D
+        ANDA    #$7F
+        CMPD    #$7F80
+        BHI     rfpe1
+        BLO     rfpe2
+        TSTW
+        BEQ     rfpe2
+rfpe1   LDD     #33             ; EDOM
+        BRA     rfpe3
+rfpe2   LDD     #34             ; ERANGE
+rfpe3   STD     _errno
+        PULS    D
+        PULSW
+rfpe9   RTS
+* float __rldexp(float x, int n)
+___rldexp
+        LDQ     2,S
+        LDX     6,S
+        JSR     [K_FPCALL]
+        FDB     IEEE_LDEXP
+        BRA     rfp_err
+* float __rfrexp(float x, int *e)
+___rfrexp
+        LDQ     2,S
+        JSR     [K_FPCALL]
+        FDB     IEEE_FREXP
+        PSHS    Y
+        LDY     8,S
+        STX     ,Y
+        PULS    Y,PC
+*===== rfpconv
+************************************************************
+* int __rfdig(float x, int n, char *buf): n (1-9) digits   *
+* of |x|, returns the decimal exponent (buf below $8000)   *
+* float __ratof(char *s, char **end): string below $8000   *
+************************************************************
+___rfdig
+        LDQ     2,S
+        LDY     6,S
+        LDX     8,S
+        JSR     [K_FPCALL]
+        FDB     IEEE_FDIGITS
+        RTS
+___ratof
+        LDX     2,S
+        JSR     [K_FPCALL]
+        FDB     IEEE_ATOF
+        PSHS    Y
+        LDY     6,S
+        STX     ,Y
+        PULS    Y,PC

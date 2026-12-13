@@ -79,9 +79,10 @@ reachable from the program, and lets BS9 write the Sparrow file.
 | `-k` | keep `.as9`, `.ls9` and `.sym` after assembling |
 | `-v` | show the BS9 command |
 | `--org=ADDR` | load address (default `$2000`) |
-| `--stack=ADDR` | initial stack pointer (default `$1D00`, with `--rom-on` `$8000`) |
+| `--stack=ADDR` | initial stack pointer in the common RAM `$0200-$2000` (default `$1D00`, constant `DEFAULT_STACK_TOP` in `cc99.h`) |
 | `--rom-on` | leave the ROM on: program, data and heap below `$8000` |
-| `--short` | `double` = `float`, `long long` = `long` (not C99, see section 7) |
+| `--double` | `double` = IEEE double (8 bytes), `long long` = 64 bit (C99, see section 7) |
+| `--short` | `double` = `float`, `long long` = `long` (the default, not C99) |
 | `--no-header` | no Sparrow header and no BASIC line, plain binary |
 | `--version` | print the version |
 
@@ -134,6 +135,16 @@ point is the load address.
 
 ## 4. Memory layout
 
+CC99 needs the **Sparrow09 v6 ROM** (`software/ROM` from December 2026).
+Programs use only its documented interface: the BIOS functions via
+`SWI2`, the shadow bytes and CPLD registers for switching the ROM
+(`software/ROM/api.as9`), the vector `K_FPCALL` (`$FFDA`) and the
+address table of the IEEE 754 library in ROM bank 1 (`$8800`). They
+therefore do not depend on the ROM version as long as this interface
+stays the same. Older ROMs (v4) are not supported: the startup code
+checks the jump tables and stops with the message `THIS PROGRAM NEEDS
+THE SPARROW09 V6 ROM`.
+
 ```
 $0000-$1FFF  common RAM: BIOS, BASIC, buffers
   $1300-$1CFF  C stack (grows downwards from $1D00, --stack)
@@ -147,54 +158,50 @@ __eop        end of the file
              uninitialised data (cleared at start)
 __end        start of the heap (malloc), grows upwards
    ...
-$FDFF        end of the heap
-$FE00-$FEFF  I/O
-$FF00-$FFFF  common ROM (vectors, K_SETOPR, interrupt trampolines)
+$FAFF        end of the heap
+$FB00-$FBFF  I/O
+$FC00-$FFFF  common ROM (vectors, FP_Call, interrupt handling)
 ```
 
-The startup code switches the ROM `$8000-$FDFF` off. A program
-therefore has **55.5 KB** (`$2000-$FDFF`, 56832 bytes) for code, data and heap; the
-stack lies in the common RAM (2.5 KB). The startup code
+The startup code switches the ROM `$8000-$FAFF` off. A program
+therefore has **54.25 KB** (`$2000-$FAFF`, 55552 bytes) for code, data
+and heap; the stack lies in the common RAM (2.5 KB). The startup code
 
 1. saves the BASIC registers and the BASIC stack pointer,
 2. sets the C stack to `STACK_TOP`,
-3. switches the ROM off with `K_SETOPR` (`JSR [$FFE0]`, A = `$20`:
-   bank 0, ROM off; `BIOS_OPR` = `$20`),
-4. clears the uninitialised data,
-5. calls `main(0, NULL)` and then `exit()`; `exit()` switches the ROM
-   on again (`K_SETOPR` with A = 0) before it returns to BASIC.
+3. checks that the v6 ROM is present (jump table of bank 0 at `$800F`,
+   vector `K_FPCALL`),
+4. switches the ROM off as documented in `api.as9`
+   (`V6_ROMEN` = 0, write to `CPLD_ROM_OFF`, interrupts masked),
+5. clears the uninitialised data,
+6. calls `main(0, NULL)` and then `exit()`; `exit()` switches the ROM
+   on again (`V6_ROMEN` = 1, `CPLD_ROM_ON`) before it returns to BASIC.
 
-This needs the ROM with the shadow register `BIOS_OPR` and the vector
-`K_SETOPR` (`software/ROM` from November 2026). Its interrupt and
-`SWI2` trampolines in the common ROM save the memory configuration,
-switch the ROM on for the handler and restore the configuration
+The interrupt handler and the `SWI2` BIOS of the v6 ROM save the
+memory configuration, switch the ROM on and restore the configuration
 afterwards, so interrupts stay enabled and BIOS calls work while the
-ROM is off. With an older ROM the startup code leaves the ROM on;
-programs that end above `$8000` then stop with the message `PROGRAM
-NEEDS THE ROM WITH K_SETOPR (ROM OFF)`, smaller programs run as with
-`--rom-on` (heap up to `$7FFF`).
+ROM is off. The same holds for the IEEE 754 library: `FP_Call`
+switches ROM bank 1 in, calls the routine and restores the banking, so
+it may be called from code anywhere in `$2000-$FAFF`.
 
-**The stack must stay visible with the ROM on:** an interrupt handler
-or a BIOS call runs on the stack of the program with the ROM switched
-on. The stack must therefore lie in the common RAM (`$0200-$1E00`) or
-in bank 0 below `$8000`, never at `$8000-$FDFF`; CC99 rejects other
-`--stack` values. The default `$1D00` uses the area `$1300-$1CFF`,
-which BIOS and BASIC do not use (FCBs at `$1200-$12FF`, BASIC stack
-from `$1FFF` downwards). Programs that need more than 2.5 KB of stack
-(deep recursion, large local arrays, VLAs) can put the stack into bank
-0, e.g. `--stack=$8000`: code, data and heap must then end 512 bytes
-below the stack.
+**The stack must lie in the common RAM** (`$0200-$2000`): interrupt
+handlers, BIOS calls and the floating point library run on the stack
+of the program with the ROM switched on. CC99 rejects other `--stack`
+values. The default `$1D00` uses the area `$1300-$1CFF`, which BIOS
+and BASIC do not use (FCBs at `$1200-$12FF`, BASIC stack from `$1FFF`
+downwards). The default is the constant `DEFAULT_STACK_TOP` in
+`cc99.h`; the end of the memory is `MEM_TOP_ROM_OFF` (`$FB00`) and
+`MEM_TOP_ROM_ON` (`$8000`).
 
-`--rom-on` gives the layout of CC9: the ROM stays on, the stack starts
-at `$8000`, and code, data, heap and stack share **24 KB**
+`--rom-on` leaves the ROM on: code, data and heap share **24 KB**
 (`$2000-$7FFF`). This is needed for programs that call routines in the
-switchable ROM (`$8000-$FDFF`) directly with `JSR`.
+switchable ROM (`$8000-$FAFF`) directly with `JSR`.
 
-**BIOS calls:** the BIOS switches RAM banks; the library calls it on
-the BASIC stack in the common RAM. With the ROM off, data passed to a
-BIOS function by address (e.g. the string for `PUTS`) must not lie at
-`$8000-$FDFF`: the BIOS reads it with the ROM on. `PEEK`/`POKE` of
-`$8000-$FDFF` access the RAM.
+**BIOS and library calls:** data passed by address to a BIOS function
+(e.g. the string for `PUTS`) or to the IEEE library (`ATOF`,
+`FDIGITS`) must lie below `$8000`, because the routine runs with the
+ROM on; the C library copies such data to the stack. `PEEK`/`POKE` of
+`$8000-$FAFF` access the RAM.
 
 ---
 
@@ -259,7 +266,7 @@ C99:
 | `__CC99__` | 1 |
 | `__SPARROW09__`, `__6309__`, `__6809__`, `__BIG_ENDIAN__` | 1 |
 | `__CHAR_UNSIGNED__` | 1, only with `-funsigned-char` |
-| `__CC99_SHORT__` | 1, only with `--short` |
+| `__CC99_SHORT__` | 1, unless `--double` is given |
 
 ### Extensions
 
@@ -321,6 +328,11 @@ arithmetically. A division by 0 raises the CPU exception (monitor).
 
 ## 7. Floating point
 
+CC99 has two floating point modes. **By default** `double` is the same
+as `float` (single precision) and the IEEE 754 library of the Sparrow09
+ROM does the work; this mode is described at the end of this section.
+With **`--double`** `double` has 8 bytes as required by C99:
+
 `float` and `double` are IEEE 754 numbers. The basic operations,
 comparisons and conversions are written in assembler (`lib/float.as9`)
 and round exactly as required by IEEE 754 (round to nearest even),
@@ -363,52 +375,63 @@ classification macros (`fpclassify`, `isnan`, `isinf`, `signbit`, ...),
 available. The `f` and `l` versions of all functions exist; they
 compute in `double`.
 
-### `--short`: single precision and 32 bit `long long`
+### Default: single precision from the ROM, 32 bit `long long`
 
-With `--short`, `double` and `long double` are the same type as `float`
-(IEEE 754 binary32, `sizeof` 4), and `long long` is the same type as
-`long` (32 bit). Complex types change accordingly (`double _Complex`
-has 8 bytes). This is not conforming to C99 (which requires at least
-10 decimal digits for `double` and 64 bits for `long long`), but
-programs become faster and need less memory for their data. The macro
-`__CC99_SHORT__` is defined, and the headers follow: `DBL_DIG` is 6,
-`DBL_MAX` about 3.4e38, `LLONG_MAX` is `LONG_MAX`, `int64_t` and
-`uint64_t` do not exist, `%lld` reads a `long`.
+By default (`--short`), `double` and `long double` are the same type
+as `float` (IEEE 754 binary32, `sizeof` 4), and `long long` is the same
+type as `long` (32 bit). Complex types change accordingly (`double
+_Complex` has 8 bytes). This is not conforming to C99 (which requires
+at least 10 decimal digits for `double` and 64 bits for `long long`),
+but programs become much smaller and faster. With **`--double`** CC99
+uses real 8 byte `double` and 64 bit `long long` as described above.
+
+In the default mode the macro `__CC99_SHORT__` is defined, and the
+headers follow: `DBL_DIG` is 6, `DBL_MAX` about 3.4e38, `LLONG_MAX` is
+`LONG_MAX`, `int64_t` and `uint64_t` do not exist, `%lld` reads a
+`long`.
 
 * Floating point values are held in the register Q like `long` values
   (instead of 8 bytes on the stack) and passed, returned and stored as
   4 bytes. Floating point constants without suffix are `float`.
-* The arithmetic is a separate single precision library
-  (`lib/sfloat.as9`), also bit exact (round to nearest even,
-  denormals, infinity, NaN); it is checked with random test vectors
-  against numpy.
-* The mathematical functions use shorter polynomials fitted for
-  single precision (accurate to 1 unit in the last place).
-* `printf` prints the exact decimal value of a number (correctly
-  rounded for every precision), `strtod` and `scanf` round correctly;
-  both are checked against the GNU C library.
-* The whole program including the library is compiled with `--short`;
-  object code of the two modes cannot be mixed (CC99 always compiles
-  the library together with the program).
+* **All floating point operations use the IEEE 754 library of the
+  ROM** (ROM bank 1), called through `JSR [K_FPCALL]` and the address
+  table at `$8800` (`lib/romfp.as9`): the four basic operations,
+  comparisons, conversions, `sqrt`, `fmod`, `sin`, `cos`, `tan`,
+  `asin`, `acos`, `atan`, `atan2`, `exp`, `log`, `log10`, `pow`,
+  `sinh`, `cosh`, `tanh`, `ldexp` and `frexp`. Arithmetic, `sqrt`,
+  `fmod` and the conversions are correctly rounded; the other functions
+  were checked with exact values (mpmath) and were correctly rounded in
+  all test cases (the ROM documentation guarantees about 1 unit in the
+  last place). `errno` is set to `EDOM` for a NaN and to `ERANGE` for
+  an infinite result. `floor`, `ceil`, `modf`, `fabs` and the C99
+  functions are written in C.
+* `printf` uses `FDIGITS` of the ROM: at most **9 significant digits**
+  are correctly rounded, further digits are printed as zeros
+  (`%.12e` of `0.1f` gives `1.000000000000e-01`, not
+  `1.000000014901e-01`). `strtod`, `atof` and `scanf` use `ATOF` of
+  the ROM (correctly rounded); hexadecimal numbers, `INF` and
+  `NAN(...)` are handled in C.
+* The whole program including the library is compiled in the same
+  mode; object code of the two modes cannot be mixed (CC99 always
+  compiles the library together with the program).
 
-Speed (executed instructions in Specht):
+Speed (executed instructions in Specht, including the call):
 
-| Operation | `double` | `--short` |
+| Operation | `--double` | default (ROM) |
 |---|---|---|
-| addition | 294 | 157 |
-| multiplication | 965 | 174 |
-| division | 2786 | 587 |
-| `sin` | 13 700 | 4 200 |
-| `exp` | 17 700 | 5 600 |
-| `log` | 22 400 | 6 900 |
-| `sqrt` | 19 900 | 4 700 |
+| addition | 294 | 160 |
+| multiplication | 965 | 184 |
+| division | 2786 | 634 |
+| `sin` | 13 700 | 2 300 |
+| `exp` | 17 700 | 2 900 |
+| `log` | 22 400 | 2 200 |
+| `sqrt` | 19 900 | 1 900 |
 
-`examples/mandel.c` needs 90 million instructions with `double` and 27
-million with `--short`. The code of the floating point library has
-about the same size in both modes; the savings in memory come from the
-data (4 instead of 8 bytes per value) and, with `long long`, from the
-smaller runtime (`tests/c/t_llong.c` needs 14.5 KB normally and
-10.5 KB with `--short`).
+`examples/mandel.c` needs 90 million instructions with `--double` and
+38 million in the default mode. Since the library is in the ROM, a
+program with `printf("%g")` and a multiplication needs 6.9 KB (10.6 KB
+with `--double`), a program with `atof`, `sin`, `sqrt`, `exp` and
+`printf` 9.8 KB (17.8 KB with the single precision library of CC99 1.0).
 
 ---
 
@@ -455,9 +478,7 @@ functions.
 ### Memory
 
 `malloc`, `calloc`, `realloc` and `free` manage the area between the
-end of the program (`__end`) and `$FDFF` (with `--rom-on` or an old ROM
-`$7FFF`). If the stack lies in bank 0 above the heap, at least 512
-bytes are kept free for it.
+end of the program (`__end`) and `$FAFF` (with `--rom-on` `$7FFF`).
 
 ### Time
 
@@ -568,16 +589,16 @@ Labels defined there are included only if the program uses them.
 ### Runtime library in assembler
 
 `lib/runtime.as9` (startup, 16/32 bit arithmetic, `setjmp`, BIOS),
-`lib/llong.as9` (64 bit arithmetic), `lib/sfloat.as9` (single
-precision for `--short`) and `lib/float.as9` (floating
-point) consist of units separated by lines `*=====`. A unit is linked only if one of its labels is used. Other
+`lib/llong.as9` (64 bit arithmetic), `lib/romfp.as9` (interface to
+the IEEE 754 library of the ROM) and `lib/float.as9` (floating
+point for `--double`) consist of units separated by lines `*=====`. A unit is linked only if one of its labels is used. Other
 `.as9` files in the library directory are handled the same way.
 
 ---
 
 ## 10. Program size and optimisation
 
-With only 55.5 KB available (24 KB with `--rom-on`), CC99 takes care of the
+With only 54.25 KB available (24 KB with `--rom-on`), CC99 takes care of the
 code size:
 
 * **Only what is used is linked:** starting from the startup code, CC99
@@ -590,13 +611,12 @@ code size:
   dead code (`-O0` switches it off).
 * BS9 shortens long branches and `JSR` automatically.
 
-Typical sizes: `printf("%d")` gives about 4 KB, with `%lld` about
-5 KB, a program with `printf` and floating point about 10.5 KB; the
-floating point operations themselves take about 2 KB, the `long long`
-operations up to 1 KB.
+Typical sizes: `printf("%d")` gives about 4 KB, a program with
+`printf` and floating point about 7 KB (10.6 KB with `--double`, where
+the floating point operations themselves take about 2 KB and the
+`long long` operations up to 1 KB).
 
-If code and data end above `$FDFF` (with the stack in bank 0: less
-than 512 bytes below the stack), the compiler stops with the error
+If code and data end above `$FAFF` (`$7FFF` with `--rom-on`), the compiler stops with the error
 `program too large` (from BS9). Whether the stack is large enough at
 run time depends on the program.
 
@@ -653,15 +673,16 @@ make test                 # tests/run_tests.sh
 CTS=/path/to/c-testsuite make test
 ```
 
-`tests/run_tests.sh` compiles the programs in `tests/c` (and those in
-`tests/short` with `--short`), runs them in Specht and compares the
+`tests/run_tests.sh` compiles the programs in `tests/c` with
+`--double` and those in `tests/short` in the default mode, runs them in Specht and compares the
 output. With Python and numpy random IEEE test vectors for all floating
-point operations (double and, for `--short`, single precision) are
+point operations (double and, in the default mode, single precision with the ROM library) are
 generated and checked,
 with Python random vectors for all `long long` operations (checked
-against Python's integer arithmetic). With `CTS` the C89 and C99 tests
+against Python's integer arithmetic). Specht must run the v6 ROM
+(`sparrow.rom` and `sparrow.sym` from `software/ROM`). With `CTS` the C89 and C99 tests
 of the [c-testsuite](https://github.com/c-testsuite/c-testsuite) are
-run: 208 of 218 pass (42 of 43 C99 tests); the others need a 32 bit
+run with `--double`: 208 of 218 pass (42 of 43 C99 tests); the others need a 32 bit
 `int`, files or GNU extensions (statement expressions).
 
 ---
@@ -682,8 +703,9 @@ run: 208 of 218 pass (42 of 43 C99 tests); the others need a 32 bit
 * BS9 allows 8000 symbols; a program of about 20 KB needs about 1000.
 * The floating point, `long long` and division routines are not
   reentrant (static work areas).
-* `printf` prints zeros beyond 17 significant digits instead of the
-  exact decimal expansion of the binary value.
+* `printf` prints zeros beyond 17 significant digits (9 in the default
+  mode) instead of the exact decimal expansion of the binary value.
+* Only the Sparrow09 v6 ROM is supported.
 
 ### Observations on BS9, the ROM and Specht
 
@@ -715,7 +737,7 @@ These points came up during development:
 | `parse.c` | parser, type checking, constant evaluation, initialisers, VLAs, lowering of complex arithmetic |
 | `type.c` | types and the usual arithmetic conversions |
 | `codegen.c` | 6309 code generator, peephole optimiser, linking |
-| `lib/` | C library (C) and runtime (`runtime.as9`, `llong.as9`, `float.as9`, `sfloat.as9`) |
+| `lib/` | C library (C) and runtime (`runtime.as9`, `llong.as9`, `float.as9`, `romfp.as9`) |
 | `include/` | headers |
 | `tools/spechtrun` | test runner using Specht |
 | `tests/` | regression tests |

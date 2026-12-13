@@ -7,7 +7,7 @@
 #include <stddef.h>
 int main(void)
 {
-   char b[64]; int n; long long x; unsigned long long y; int64_t z = INT64_MIN; char hc; short hs; double d; float f;
+   char b[64]; int n; long long x = 0; unsigned long long y = 0; int64_t z = INT64_MIN; char hc = 0; short hs = 0; double d; float f = 0;
    printf("%lld %llu %llx %llX %llo\n", -1234567890123LL, ULLONG_MAX, 0xdeadbeefcafeULL, 255ULL, 8ULL);
    printf("[%20lld] [%-20lld] [%+lld] [%020lld] [%.25lld]\n", LLONG_MAX, LLONG_MIN, 5LL, -42LL, 7LL);
    printf("%" PRId64 " %" PRIu32 " %" PRIx16 " %jd %zu %td\n", z, UINT32_MAX, (uint16_t)0xabcd, (intmax_t)-9, sizeof(int), (ptrdiff_t)-3);

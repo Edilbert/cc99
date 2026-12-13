@@ -6,42 +6,51 @@
 *===== startup
 ************************************************************
 * Program entry, called from BASIC with SYS                *
+* Uses only the documented v6 interface (api.as9):         *
 * - saves the BASIC registers and stack pointer            *
-* - sets up the C stack                                    *
-* - switches the ROM $8000-$FDFF off (if ROMOFF = 1 and    *
-*   the ROM has K_SETOPR), so that the RAM up to $FDFF is  *
-*   available                                              *
+* - sets up the C stack in the common RAM (STACK_TOP)      *
+* - checks for the v6 ROM: jump table of bank 0 at $800F   *
+*   (JMP opcodes) and K_FPCALL ($FFDA) in the common ROM   *
+* - switches the ROM $8000-$FAFF off (ROMOFF = 1):         *
+*   shadow byte V6_ROMEN and CPLD_ROM_OFF                  *
 * - clears uninitialized data                              *
 * - calls main(0, NULL) and exit()                         *
 ************************************************************
+V6_ROMEN     = $00C1            ; shadow: 1 = ROM on, 0 = ROM off
+CPLD_ROM_OFF = $FB14            ; any write: $8000-$FAFF shows RAM
+CPLD_ROM_ON  = $FB15            ; any write: $8000-$FAFF shows ROM
+K_FPCALL     = $FFDA            ; FP_Call: IEEE 754 library in ROM bank 1
 __start PSHS    U,Y,X,DP
         STS     __savesp
         LDS     #STACK_TOP
         LDD     #$8000
         STD     __memtop
-#if ROMOFF
-        LDD     $FFE0           ; K_SETOPR: vector into the common ROM?
-        CMPD    #$FF00
+        LDA     >$800F          ; v6 ROM: bank 0 jump table
+        CMPA    #$7E
+        BNE     __st5
+        LDA     >$8012
+        CMPA    #$7E
+        BNE     __st5
+        LDD     >K_FPCALL       ; FP_Call in the common ROM
+        CMPD    #$FC00
         BLO     __st5
-        CMPD    #$FFE0
-        BHS     __st5
-        LDA     #$20            ; bank 0, ROM off
-        JSR     [$FFE0]
+#if ROMOFF
+        ORCC    #$50            ; ROM off (documented in api.as9)
+        CLR     >V6_ROMEN
+        STA     >CPLD_ROM_OFF
+        ANDCC   #$AF
         INC     __romoff
         LDD     #MEM_TOP
         STD     __memtop
+#endif
         BRA     __st6
-__st5   LDX     #__end          ; old ROM: the program must fit below it
-        CMPX    #$8000
-        BLS     __st6
-        LDX     #__stmsg
+__st5   LDX     #__stmsg        ; no v6 ROM
         LDB     #3              ; PUTS
         SWI2
         LDD     #1
-        BRA     __st9
-__stmsg FCC     "PROGRAM NEEDS THE ROM WITH K_SETOPR (ROM OFF)"
+        BRA     __st8
+__stmsg FCC     "THIS PROGRAM NEEDS THE SPARROW09 V6 ROM"
         FCB     10,0
-#endif
 __st6   LDX     #__bss
         LDW     #__end-__bss
         BEQ     __st1
@@ -56,11 +65,14 @@ __st1   CLRD
         JSR     _exit
 * void __exit(int status): return to BASIC
 ___exit LDD     2,S
-__st9   TST     __romoff
+        TST     __romoff
         BEQ     __st8
         PSHS    D
-        CLRA                    ; bank 0, ROM on
-        JSR     [$FFE0]
+        ORCC    #$50            ; ROM on again
+        LDA     #1
+        STA     >V6_ROMEN
+        STA     >CPLD_ROM_ON
+        ANDCC   #$AF
         PULS    D
 __st8   LDS     __savesp
         PULS    U,Y,X,DP
@@ -316,40 +328,28 @@ __lj1   LDU     ,X
         JMP     [4,X]
 *===== bios
 ************************************************************
-* BIOS calls (SWI2)                                        *
-* The BIOS switches RAM banks: the stack must be in the    *
-* common RAM ($0000-$1FFF) during a BIOS call. The C stack *
-* is in bank 0, so we use the stack of BASIC (__savesp).   *
+* BIOS calls (SWI2), the C stack is in the common RAM      *
 ************************************************************
 * int __bios_putc(int c)  : output character via SWI2 PUTC
 ___bios_putc
         LDA     3,S
-        STS     __cstack
-        LDS     __savesp
         LDB     #0
         SWI2
-        LDS     __cstack
         LDD     2,S
         RTS
 * int __bios_getc(void)   : wait for a character via SWI2 GETC
 ___bios_getc
-        STS     __cstack
-        LDS     __savesp
 __bg1   LDB     #1
         SWI2
         TSTB
         BEQ     __bg1
-        LDS     __cstack
         TFR     A,B
         CLRA
         RTS
 * int __bios_poll(void)   : -1 if no character available
 ___bios_poll
-        STS     __cstack
-        LDS     __savesp
         LDB     #1
         SWI2
-        LDS     __cstack
         TSTB
         BEQ     __bp1
         TFR     A,B
@@ -363,14 +363,10 @@ ___bios LDX     6,S
         LDD     4,S
         TFR     B,A
         LDB     3,S
-        STS     __cstack
-        LDS     __savesp
         SWI2
-        LDS     __cstack
         STX     ___bios_x
         RTS
 ___bios_x RMB   2
-__cstack RMB    2
 * unsigned long __jiffies(void) : 50 Hz counter of the BIOS
 ___jiffies
         ORCC    #$50

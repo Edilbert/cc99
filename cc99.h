@@ -12,7 +12,16 @@
 #include <ctype.h>
 #include <stdint.h>
 
-#define CC99_VERSION "1.0"
+/* Memory of the Sparrow09 v6 (see api.as9 of the ROM).
+   The C stack must be in the common RAM ($0000-$1FFF), because interrupt
+   entries and the Far/FP_Call routines switch banks while using it.
+   $1300-$1CFF is not used by BIOS and BASIC; change DEFAULT_STACK_TOP
+   (or use --stack=ADDR) to move the stack. */
+#define DEFAULT_STACK_TOP 0x1D00   /* stack grows down from here       */
+#define MEM_TOP_ROM_OFF   0xFB00   /* end of RAM with the ROM off      */
+#define MEM_TOP_ROM_ON    0x8000   /* end of RAM with the ROM on       */
+
+#define CC99_VERSION "2.0"
 
 typedef struct Type   Type;
 typedef struct Token  Token;
@@ -277,7 +286,7 @@ extern Obj *all_globals;   /* list of all globals and functions */
 typedef struct {
    long org;          /* load address of the program */
    long stack_top;    /* initial S */
-   int  rom_off;      /* switch the ROM $8000-$FDFF off at the start */
+   int  rom_off;      /* switch the ROM $8000-$FAFF off at the start */
    int  short_mode;   /* --short: double = float, long long = long */
    char *outname;     /* .x file name */
    int  header;       /* write Sparrow header + BASIC stub */

@@ -988,6 +988,13 @@ static void array_initializer2(Token **rest, Token *tok, Initializer *init, int 
    *rest = tok;
 }
 
+/* unnamed bit-fields take no value from an initializer list */
+static Member *skip_unnamed(Member *mem)
+{
+   while (mem && mem->is_bitfield && !mem->name) mem = mem->next;
+   return mem;
+}
+
 static void struct_initializer1(Token **rest, Token *tok, Initializer *init)
 {
    Member *mem = init->ty->members;
@@ -1004,6 +1011,7 @@ static void struct_initializer1(Token **rest, Token *tok, Initializer *init)
          mem = mem->next;
          continue;
       }
+      mem = skip_unnamed(mem);
       if (mem)
       {
          initializer2(&tok, tok, init->children[mem->idx]);
@@ -1016,7 +1024,7 @@ static void struct_initializer1(Token **rest, Token *tok, Initializer *init)
 static void struct_initializer2(Token **rest, Token *tok, Initializer *init, Member *mem)
 {
    int first = mem == init->ty->members;
-   for (; mem && !is_end(tok); mem = mem->next)
+   for (mem = skip_unnamed(mem); mem && !is_end(tok); mem = skip_unnamed(mem->next))
    {
       Token *start = tok;
       if (!first) tok = skip(tok, ",");
@@ -1029,7 +1037,7 @@ static void struct_initializer2(Token **rest, Token *tok, Initializer *init, Mem
 
 static void union_initializer(Token **rest, Token *tok, Initializer *init)
 {
-   init->mem = init->ty->members;
+   init->mem = skip_unnamed(init->ty->members);
    if (equal(tok, "{") && equal(tok->next, "."))
    {
       Member *mem = struct_designator(&tok, tok->next, init->ty);
@@ -1039,13 +1047,14 @@ static void union_initializer(Token **rest, Token *tok, Initializer *init)
       *rest = skip(tok, "}");
       return;
    }
+   if (!init->mem) error_tok(tok, "union has no named member");
    if (equal(tok, "{"))
    {
-      initializer2(&tok, tok->next, init->children[0]);
+      initializer2(&tok, tok->next, init->children[init->mem->idx]);
       consume(&tok, tok, ",");
       *rest = skip(tok, "}");
    }
-   else initializer2(rest, tok, init->children[0]);
+   else initializer2(rest, tok, init->children[init->mem->idx]);
 }
 
 static void initializer2(Token **rest, Token *tok, Initializer *init)
@@ -1227,6 +1236,17 @@ static void write_double(char *buf, double d, int size)
    }
 }
 
+/* loc = the 16 bit unit of the bit-field */
+static void write_bitfield(char *loc, Member *mem, Node *e)
+{
+   unsigned v = ((unsigned char)loc[0] << 8) | (unsigned char)loc[1];
+   unsigned mask = ((1u << mem->bit_width) - 1) << mem->bit_offset;
+   unsigned x = (unsigned)eval(e);
+   v = (v & ~mask) | ((x << mem->bit_offset) & mask);
+   loc[0] = (char)(v >> 8);
+   loc[1] = (char)v;
+}
+
 static Relocation *write_gvar_data(Relocation *cur, Initializer *init, Type *ty,
                                    char *buf, int offset)
 {
@@ -1246,16 +1266,7 @@ static Relocation *write_gvar_data(Relocation *cur, Initializer *init, Type *ty,
          if (mem->is_bitfield)
          {
             Node *e = init->children[mem->idx]->expr;
-            if (e)
-            {
-               char *loc = buf + offset + mem->offset;
-               unsigned v = ((unsigned char)loc[0] << 8) | (unsigned char)loc[1];
-               unsigned mask = ((1u << mem->bit_width) - 1) << mem->bit_offset;
-               unsigned x = (unsigned)eval(e);
-               v = (v & ~mask) | ((x << mem->bit_offset) & mask);
-               loc[0] = (char)(v >> 8);
-               loc[1] = (char)v;
-            }
+            if (e) write_bitfield(buf + offset + mem->offset, mem, e);
          }
          else
             cur = write_gvar_data(cur, init->children[mem->idx], mem->ty, buf,
@@ -1268,6 +1279,12 @@ static Relocation *write_gvar_data(Relocation *cur, Initializer *init, Type *ty,
       Member *mem = init->mem ? init->mem : ty->members;
       if (init->expr) error_tok(init->expr->tok, "initializer element is not constant");
       if (!mem) return cur;
+      if (mem->is_bitfield)
+      {
+         Node *e = init->children[mem->idx]->expr;
+         if (e) write_bitfield(buf + offset, mem, e);
+         return cur;
+      }
       return write_gvar_data(cur, init->children[mem->idx], mem->ty, buf, offset);
    }
    if (!init->expr) return cur;

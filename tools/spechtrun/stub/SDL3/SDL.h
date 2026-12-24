@@ -64,6 +64,8 @@ static inline bool SDL_PollEvent(SDL_Event *e){(void)e;return false;}
 static inline bool SDL_ShowSimpleMessageBox(Uint32 f,const char *t,const char *m,SDL_Window *w)
    {(void)f;(void)w;fprintf(stderr,"%s: %s\n",t,m);return true;}
 #define SDLK_SCANCODE_MASK (1<<30)
+#define SDL_SCANCODE_F1 58
+#define SDL_SCANCODE_F12 69
 #define SDL_SCANCODE_INSERT 0x1000
 #define SDL_SCANCODE_RIGHT 0x1001
 #define SDL_SCANCODE_UP 0x1002

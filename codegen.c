@@ -322,7 +322,7 @@ static void addr_load(Node *node, char *buf)
       if (p->lhs->ty->kind == TY_ARRAY && static_addr(p->lhs, 0, tmp))
       {
          gen_expr(p->rhs);
-         if (p->lhs->kind == ND_VAR && p->lhs->var->is_local) emit("LEAX %s", tmp);
+         if (strchr(tmp, ',')) emit("LEAX %s", tmp);        /* local, also a member of a struct */
          else emit("LDX #%s", tmp);
          strcpy(buf, "D,X");
          return;
